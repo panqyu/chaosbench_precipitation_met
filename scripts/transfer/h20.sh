@@ -3,11 +3,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-base=/data3/h20_docker_train
+base=${SEVIR_BASE:-"$PWD/.sevir"}
 raw="$base/data/sevir-data"
-root="$base/data/sevir-data-zarr"
-env_dir="$base/envs/met-sevir"
-ae="$base/checkpoints/flowcast/ae_early_stopping_model.pt"
+root="$base/result/sevir-data-zarr"
+env_dir="$base/env/met-sevir"
+ae="$base/model/flowcast/ae_early_stopping_model.pt"
 sha=88aa0572774211ccb2ffe89ade5ba7a7a664b62154156705c9abf52dd213133a
 gpus=${GPUS:-8}
 workers=${H5_WORKERS:-12}
@@ -26,6 +26,7 @@ if [[ "$step" == help ]]; then
     exit 0
 fi
 source "$env_dir/bin/activate"
+mkdir -p "$base/result"
 
 if [[ "$step" == setup ]]; then
     python -m pip install --upgrade pip
@@ -69,7 +70,7 @@ types=(storm random)
 limit=()
 read_batch=16
 if [[ "$step" == smoke ]]; then
-    root=$(mktemp -d "$base/data/met-smoke.XXXXXXXX")
+    root=$(mktemp -d "$base/result/met-smoke.XXXXXXXX")
     echo "Smoke output: $root"
     types=(storm)
     limit=(--limit-events 16)
@@ -81,7 +82,7 @@ elif [[ "$step" != convert && "$step" != check ]]; then
     exit 2
 fi
 
-df -h "$base/data"
+df -h "$base/data" "$base/result"
 if [[ "$step" == convert ]]; then
     python scripts/transfer/check_h20.py --base "$base" --zarr-root "$root" --preflight
 fi

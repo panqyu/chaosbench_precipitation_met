@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>MeT · SEVIR 训练进度</title>
+<style>
+:root {
+  --bg:#f1f5f8; --text:#152d40; --sub:#536b7d; --line:#dfe7ed;
+  --train:#007d73; --val:#ca551f; --blue:#29597c; --muted:#e5edf2;
+  color-scheme:light; font:15px/1.5 "Segoe UI","Microsoft YaHei","Noto Sans CJK SC",sans-serif;
+  font-variant-numeric:tabular-nums; color:var(--text); background:var(--bg);
+}
+* { box-sizing:border-box }
+body,h1,h2,p { margin:0 }
+main { max-width:1340px; margin:auto; padding:32px 40px 44px }
+header,.line,.legend,.brand,.tag,.point,.buttons { display:flex; align-items:center }
+header,.line { justify-content:space-between; gap:12px }
+.brand { gap:16px }
+h1 { font-size:28px; letter-spacing:.5px; line-height:1.3 }
+header p { margin-top:5px; font-size:14px }
+h2 { font-size:19px; font-weight:650 }
+.sub,header p { color:var(--sub) }
+.tag { background:#e2eeef; color:#126862; padding:7px 14px; border-radius:22px; font-size:14px; font-weight:600; white-space:nowrap }
+.summary,.charts { display:grid; gap:16px; margin-top:20px }
+.summary { grid-template-columns:1.05fr 1fr 1fr 1.2fr; margin-top:26px }
+.charts { grid-template-columns:minmax(0,2.25fr) minmax(316px,1fr) }
+.card { background:#fff; border:1px solid var(--line); border-radius:16px; padding:21px 23px; min-width:0 }
+.summary .card { padding:17px 21px 18px }
+.label { font-weight:550; color:var(--sub); display:flex; align-items:center; gap:7px }
+.big { display:block; font-size:34px; font-weight:650; line-height:1.32; margin:3px 0 6px; letter-spacing:-.7px }
+.big small { font-size:20px; font-weight:500; letter-spacing:0; color:var(--sub) }
+.summary .sub,.note { font-size:14px }
+.track { height:7px; background:#edf2f5; border-radius:9px; overflow:hidden }
+.fill { display:block; height:100%; border-radius:9px; background:var(--train) }
+.summary .track { margin-top:14px }
+#percent { color:var(--train); margin-left:auto; font-size:14px }
+#best .big { color:var(--val) }
+.train { color:var(--train) }
+.val { color:var(--val) }
+.legend { gap:12px }
+button { background:transparent; font:inherit; color:var(--sub); cursor:pointer; border:0; border-radius:6px; padding:3px 5px }
+button:hover,button:focus-visible { background:#eef4f7; color:var(--text) }
+button:focus-visible,#plot:focus-visible { outline:2px solid var(--blue) }
+.legend button { display:flex; align-items:center; gap:7px; font-weight:600; font-size:14px }
+.legend button[aria-pressed=false] { opacity:.55; text-decoration:line-through }
+.mark { display:inline-block; width:23px; height:3px; background:currentColor; border-radius:3px; position:relative }
+.mark:after { position:absolute; content:""; width:7px; height:7px; left:8px; top:-2px; background:currentColor; border-radius:50% }
+#plot { position:relative; margin:12px 0 4px; height:320px; touch-action:pan-y }
+#plot svg { width:100%; height:100%; display:block; overflow:visible }
+#plot text { font-family:inherit; font-size:13px; fill:var(--sub) }
+#plot .region { font-weight:650; font-size:14px; fill:var(--blue) }
+#tip { pointer-events:none; position:absolute; border-radius:10px; padding:12px 14px; background:#fff; box-shadow:0 4px 20px #182a3a25; border:1px solid var(--line); font-size:14px }
+#tip div { display:flex; gap:14px; justify-content:space-between; margin-top:3px }
+#tip[hidden], [hidden] { display:none!important }
+.note { display:flex; gap:9px; align-items:center; padding-top:14px; border-top:1px solid var(--line); color:var(--sub) }
+.note:before { content:""; flex:none; width:8px; height:8px; border:2px solid var(--val); border-radius:50% }
+aside { display:flex; flex-direction:column; justify-content:space-between; gap:16px }
+aside .sub { font-size:13px }
+aside .line b { font-size:16px }
+#speeds { display:grid; gap:14px; margin-top:19px }
+#speeds .track { height:9px; margin-top:8px }
+#speeds .line { font-size:14px; gap:6px }
+aside section+section { border-top:1px solid var(--line); padding-top:16px }
+aside h2 { font-size:18px }
+#eta { display:block; font-size:26px; font-weight:650; color:var(--blue); margin:3px 0 }
+#wait { color:var(--train); font-size:18px }
+#waitText { margin-top:5px }
+footer { color:var(--sub); margin:17px 2px 0; font-size:14px }
+.detail { margin-top:22px }
+.detail h2 { white-space:nowrap }
+.buttons { gap:10px; flex-wrap:wrap; justify-content:flex-end }
+.buttons button { padding:6px 12px; border:1px solid var(--line); font-size:14px }
+.scroll { margin-top:14px; overflow:auto }
+table { width:100%; border-collapse:collapse; text-align:right; white-space:nowrap; font-size:14px }
+th,td { border-bottom:1px solid var(--line); padding:11px 12px }
+th { color:var(--sub); background:#f5f8fa; font-weight:600 }
+td:first-child,th:first-child { text-align:left }
+tr.best { background:#fff6ef }
+tr:hover { background:#eef8f7 }
+.detail p { margin-top:12px; color:var(--sub); font-size:13px }
+.preview .detail,.preview #zoom { display:none!important }
+.preview main { width:1200px; padding-bottom:0 }
+@media(max-width:1000px) {
+  main { padding:24px }
+  .charts { grid-template-columns:1fr }
+  .summary { grid-template-columns:1fr 1fr }
+  aside { display:grid; grid-template-columns:1.1fr 1fr; gap:12px 24px }
+  aside section:first-child { grid-row:span 2 }
+  aside section:nth-child(2) { border-top:0; padding-top:0 }
+}
+@media(max-width:640px) {
+  main { padding:18px 12px }
+  .brand { gap:10px }
+  .brand svg { display:none }
+  h1 { font-size:22px }
+  header { align-items:start; flex-wrap:wrap; gap:8px }
+  .tag { padding:4px 10px; font-size:12px }
+  .summary,.charts { gap:10px; margin-top:14px }
+  .summary .card,.card { padding:14px 12px; border-radius:12px }
+  .summary .sub,header p { font-size:12px }
+  .label { font-size:14px }
+  .big { font-size:25px }
+  .big small { font-size:16px }
+  .legend { gap:2px }
+  .legend button { font-size:13px; gap:4px }
+  .chart-head { flex-wrap:wrap; gap:4px }
+  #plot { height:268px }
+  #plot text,#plot .region { font-size:11px }
+  aside { display:flex; gap:15px }
+  aside section:nth-child(2) { border-top:1px solid var(--line); padding-top:14px }
+  #speeds { margin:12px 0 3px }
+}
+@media print { main { padding:0 } .buttons { display:none } .card { break-inside:avoid } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="brand">
+      <svg width="54" height="54" viewBox="0 0 54 54" aria-hidden="true">
+        <rect width="54" height="54" rx="15" fill="#0b706e"/>
+        <g fill="none" stroke-width="2.5" stroke-linecap="round">
+          <path d="M10 32Q13 14 30 11M12 41Q15 18 41 14" stroke="#90dcd1"/>
+          <path d="M21 42Q24 23 44 23M30 42Q32 32 43 32" stroke="#fff"/>
+        </g>
+      </svg>
+      <div><h1>MeT 降水临近预报 · 训练进度</h1>
+        <p>SEVIR VIL　/　dim 768　/　1.34 亿可训练参数　/　全局批量 408</p>
+      </div>
+    </div>
+    <div class="tag" id="status"></div>
+  </header>
+  <section class="summary" aria-label="本次快照">
+    <div class="card">
+      <div class="label">已完成轮次 <span id="percent"></span></div>
+      <strong class="big"><span id="epoch"></span> <small>/ 300</small></strong>
+      <div class="track"><span id="progress" class="fill"></span></div>
+    </div>
+    <div class="card">
+      <div class="label">本轮训练损失</div>
+      <strong class="big" id="train"></strong><div class="sub">train_loss_epoch</div>
+    </div>
+    <div class="card">
+      <div class="label">本轮验证损失</div>
+      <strong class="big" id="val"></strong><div class="sub">val_loss_epoch</div>
+    </div>
+    <div class="card" id="best">
+      <div class="label">历史最低验证损失</div>
+      <strong class="big" id="low"></strong><div class="sub" id="lowAt"></div>
+    </div>
+  </section>
+  <section class="charts">
+    <article class="card">
+      <div class="line chart-head">
+        <h2>每轮损失曲线</h2>
+        <div class="legend">
+          <button id="zoom" hidden>最近 30 轮</button>
+          <button id="trainBtn" aria-pressed="true"><i class="mark train"></i>训练</button>
+          <button id="valBtn" aria-pressed="true"><i class="mark val"></i>验证（EMA）</button>
+        </div>
+      </div>
+      <div id="plot" role="group" tabindex="0" aria-label="各轮损失，使用左右方向键查看每轮数值">
+        <svg id="graph" aria-hidden="true"></svg>
+        <div id="tip" hidden role="status"></div>
+      </div>
+      <div class="note" id="note"></div>
+    </article>
+    <aside class="card">
+      <section>
+        <div class="line"><h2>平均每轮耗时</h2><span class="sub">含验证和保存</span></div>
+        <div id="speeds"></div>
+      </section>
+      <section>
+        <div class="label">预计剩余时间</div>
+        <strong id="eta"></strong>
+        <div id="etaText" class="sub"></div>
+      </section>
+      <section>
+        <div class="line"><h2>早停计数</h2><strong id="wait"></strong></div>
+        <div id="waitText" class="sub">验证损失连续 32 轮未创新低时停止训练。</div>
+      </section>
+    </aside>
+  </section>
+  <footer>仅统计完成训练和验证的轮次。损失越低越好，实际降水预报效果需在独立测试集上评估。</footer>
+  <section class="card detail">
+    <div class="line"><h2>逐轮明细</h2>
+      <div class="buttons"><button id="sort">按轮次升序</button><button id="save">下载 CSV</button></div>
+    </div>
+    <div class="scroll">
+      <table><thead><tr>
+        <th>轮次</th><th>卡数</th><th>累计更新</th><th>训练损失</th><th>验证损失</th>
+        <th>训练时间</th><th>验证时间</th><th>总耗时</th><th>早停计数</th>
+      </tr></thead><tbody id="rows"></tbody></table>
+    </div>
+    <p>浅橙色行对应最低验证损失。总耗时包括训练、验证和当轮保存等开销，不计轮次之间的暂停。快照不自动刷新。</p>
+  </section>
+</main>
+<script id="epochs" type="text/csv">
+epoch,global_step,train_loss_epoch,val_loss_epoch,world_size,train_s,val_s,wall_s,wait_count
+1,127,0.7700297236442566,1.5025835037231445,2,1459.912,123.012,1588.072,0
+2,254,0.46856552362442017,1.20826256275177,2,1459.886,123.013,1591.538,0
+3,381,0.4162231981754303,0.9822021722793579,2,1460.24,122.996,1591.865,0
+4,508,0.40493664145469666,0.8239517211914062,2,1461.563,123.059,1595.249,0
+5,635,0.3965218961238861,0.711961030960083,2,1460.423,122.974,1589.723,0
+6,762,0.38689154386520386,0.631409227848053,2,1460.295,122.972,1592.75,0
+7,889,0.3800352215766907,0.5729663968086243,4,806.742,61.618,874.213,0
+8,1016,0.37714919447898865,0.532408595085144,4,731.023,61.599,801.769,0
+9,1143,0.3728678524494171,0.503859281539917,4,732.469,61.646,800.566,0
+10,1270,0.3686516582965851,0.48232293128967285,4,731.168,61.572,802.062,0
+11,1397,0.36584094166755676,0.4639001190662384,4,731.145,61.599,798.37,0
+</script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const set = (id, text) => { $(id).textContent = text; };
+if (location.hash === "#preview") document.body.classList.add("preview");
+const csv = $("epochs").textContent.trim();
+const rows = csv.split(/\r?\n/).slice(1).map(line => {
+  const [epoch,step,train,val,gpus,trainSec,valSec,wall,wait] = line.split(",").map(Number);
+  return {epoch,step,train,val,gpus,trainSec,valSec,wall,wait};
+});
+const end = rows.at(-1);
+const best = rows.reduce((a,b) => a.val <= b.val ? a : b);
+const mean = list => list.reduce((s,r) => s + r.wall,0) / list.length;
+const decimal = n => n.toFixed(5);
+const percent = n => (100 * n).toFixed(1) + "%";
+const duration = sec => {
+  const t = Math.round(sec);
+  return `${Math.floor(t/60)} 分 ${String(t%60).padStart(2,"0")} 秒`;
+};
+const done = end.epoch >= 300 || end.wait >= 32;
+set("status", `训练快照　·　第 ${end.epoch} 轮`);
+set("epoch", end.epoch);
+set("percent", percent(end.epoch / 300));
+$("progress").style.width = percent(end.epoch / 300);
+set("train", decimal(end.train));
+set("val", decimal(end.val));
+set("low", decimal(best.val));
+const drop = rows[0].val > 0 && best.epoch > 1 ? `　较首轮下降 ${percent(1 - best.val / rows[0].val)}` : "";
+set("lowAt", `第 ${best.epoch} 轮${drop}`);
+set("wait", `${end.wait} / 32`);
+const switches = rows.filter((r,i) => i && rows[i-1].gpus !== r.gpus);
+const lastChange = switches.at(-1);
+const change = lastChange ?
+  `第 ${lastChange.epoch} 轮起从 ${rows[lastChange.epoch-2].gpus} 卡切换至 ${lastChange.gpus} 卡` :
+  `使用 ${end.gpus} 卡`;
+set("note", `圆环标出最低验证损失。${change}，每轮更新 127 次。`);
+const groups = Array.from(new Set(rows.map(r => r.gpus))).map(n => {
+  const group = rows.filter(r => r.gpus === n);
+  return {n, count:group.length, seconds:mean(group)};
+});
+const longest = Math.max(...groups.map(g => g.seconds));
+$("speeds").innerHTML = groups.map(g =>
+  `<div><div class="line"><span>${g.n} 卡 <span class="sub">· ${g.count} 轮</span></span>
+   <b>${duration(g.seconds)}</b></div>
+   <div class="track"><span class="fill" style="width:${percent(g.seconds / longest)};background:${g.n === end.gpus ? "var(--train)" : "#7194ae"}"></span></div></div>`
+).join("");
+const recent = rows.slice(Math.max(end.epoch - 3, lastChange ? lastChange.epoch - 1 : 0));
+const pace = mean(recent);
+const remaining = (300 - end.epoch) * pace;
+set("eta", done ? (end.wait >= 32 ? "已触发早停" : "训练已完成") : `约 ${(remaining / 3600).toFixed(1)} 小时`);
+set("etaText", done ? `共完成 ${end.epoch} 轮。` :
+    `按 ${end.gpus} 卡最近 ${recent.length} 轮平均 ${duration(pace)} 估算，假设跑满 300 轮，不含暂停。`);
+
+let descending = true;
+function detail() {
+  const ordered = descending ? [...rows].reverse() : rows;
+  $("rows").innerHTML = ordered.map(r =>
+    `<tr class="${r === best ? "best" : ""}"><td>${r.epoch}${r === best ? "　最低" : ""}</td>
+     <td>${r.gpus}</td><td>${r.step}</td><td>${decimal(r.train)}</td><td>${decimal(r.val)}</td>
+     <td>${duration(r.trainSec)}</td><td>${duration(r.valSec)}</td><td>${duration(r.wall)}</td><td>${r.wait}</td></tr>`
+  ).join("");
+  set("sort", descending ? "按轮次升序" : "按轮次降序");
+}
+detail();
+$("sort").onclick = () => { descending = !descending; detail(); };
+$("save").onclick = () => {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([csv + "\n"], {type:"text/csv"}));
+  a.download = "metrics.csv";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+};
+
+const plot = $("plot");
+const shown = new Set(["train","val"]);
+let zoom = false;
+let view, x, y, left, right, bottom, active;
+const topY = 33;
+const dot = (xx,yy,r,color,stroke="white",size=1.8) =>
+  `<circle cx="${xx}" cy="${yy}" r="${r}" fill="${color}" stroke="${stroke}" stroke-width="${size}"/>`;
+const label = (xx,yy,s,anchor="middle",cls="") =>
+  `<text class="${cls}" x="${xx}" y="${yy}" text-anchor="${anchor}">${s}</text>`;
+const line = (x1,y1,x2,y2,color,dash="") =>
+  `<line x1="${x1}" x2="${x2}" y1="${y1}" y2="${y2}" stroke="${color}" stroke-dasharray="${dash}"/>`;
+function hideTip() {
+  $("tip").hidden = true;
+  if ($("cursor")) $("cursor").innerHTML = "";
+  active = undefined;
+}
+function draw() {
+  hideTip();
+  const w = plot.clientWidth, h = plot.clientHeight;
+  const compact = w < 480;
+  left = compact ? 38 : 52;
+  right = w - (compact ? 13 : 23);
+  bottom = h - 34;
+  view = zoom ? rows.slice(-30) : rows;
+  const num = view.length;
+  const values = view.flatMap(r => [...shown].map(key => r[key]));
+  const high = Math.max(...values), low = Math.min(...values);
+  const span = Math.max(high - low, high * 0.02, 0.0001);
+  const guess = span / (compact ? 5 : 6);
+  const scale = 10 ** Math.floor(Math.log10(guess));
+  const step = [1, 2, 2.5, 5, 10].map(a => a * scale).find(a => a >= guess * .94) || scale * 10;
+  const y0 = Math.max(0, Math.floor((low - span * .04) / step) * step);
+  const y1 = Math.ceil((high + span * .04) / step) * step;
+  const precision = Math.max(0, -Math.floor(Math.log10(step))) + (Math.abs(step / scale - 2.5) < .001 ? 1 : 0);
+  x = i => num === 1 ? (left + right) / 2 : left + (right - left) * i / (num - 1);
+  y = v => bottom - (v - y0) / (y1 - y0) * (bottom - topY);
+  let svg = "";
+  for (let i=0; i<num;) {
+    let j = i + 1;
+    while (j < num && view[j].gpus === view[i].gpus) j++;
+    const a = i === 0 ? left : x(i - .5);
+    const b = j === num ? right : x(j - .5);
+    if (num > 1 && switches.length && view[i].gpus === end.gpus) {
+      svg += `<rect x="${a}" y="${topY}" width="${b-a}" height="${bottom-topY}" fill="#f0f8f7"/>`;
+    }
+    if (i) svg += line(a,topY-7,a,bottom,"#88a6b4","4 4");
+    if (b - a > 40) svg += label((a + b)/2,18,`${view[i].gpus} 卡`,"middle","region");
+    i = j;
+  }
+  for (let i=0; i<=Math.round((y1-y0)/step); i++) {
+    const tick = y0 + step * i, yy = y(tick);
+    svg += line(left,yy,right,yy,"#dce6eb");
+    svg += label(left-10,yy+4,tick.toFixed(precision),"end");
+  }
+  const labels = Math.min(num, Math.max(2,Math.floor((right-left)/(compact ? 34 : 40))+1));
+  for (let k=0; k<labels; k++) {
+    const i = labels === 1 ? 0 : Math.round(k*(num-1)/(labels-1));
+    svg += label(x(i),bottom+23,view[i].epoch);
+  }
+  for (const key of shown) {
+    const color = `var(--${key})`;
+    const points = view.map((r,i) => `${x(i)},${y(r[key])}`).join(" ");
+    svg += `<polyline points="${points}" fill="none" stroke="${color}" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>`;
+    view.forEach((r,i) => {
+      const mark = key === "val" && r === best;
+      if (mark) svg += dot(x(i),y(r[key]),8,"white",color,2);
+      if (num <= 30 || mark || i === num-1) svg += dot(x(i),y(r[key]),4.6,color);
+    });
+  }
+  $("graph").innerHTML = svg + '<g id="cursor"></g>';
+}
+function inspect(i) {
+  active = Math.max(0,Math.min(view.length-1,i));
+  const r = view[active], xx = x(active);
+  $("cursor").innerHTML = line(xx,topY,xx,bottom,"#678799","4 3") +
+    [...shown].map(k => dot(xx,y(r[k]),6,`var(--${k})`)).join("");
+  const tip = $("tip");
+  tip.innerHTML = `<b>第 ${r.epoch} 轮 · ${r.gpus} 卡</b>
+    <div class="train">训练 <b>${decimal(r.train)}</b></div>
+    <div class="val">验证 <b>${decimal(r.val)}</b></div>
+    <div>耗时 <b>${duration(r.wall)}</b></div>`;
+  tip.hidden = false;
+  tip.style.left = Math.max(0,Math.min(plot.clientWidth - tip.offsetWidth,
+    xx > plot.clientWidth/2 ? xx-tip.offsetWidth-13 : xx+13)) + "px";
+  tip.style.top = topY + 4 + "px";
+}
+for (const key of ["train","val"]) {
+  const btn = $(key+"Btn");
+  btn.onclick = () => {
+    if (shown.has(key) && shown.size === 1) return;
+    if (shown.has(key)) shown.delete(key); else shown.add(key);
+    btn.setAttribute("aria-pressed", String(shown.has(key)));
+    draw();
+  };
+}
+$("zoom").hidden = rows.length <= 30;
+$("zoom").onclick = () => {
+  zoom = !zoom;
+  set("zoom", zoom ? "全部轮次" : "最近 30 轮");
+  draw();
+};
+plot.onpointerdown = plot.onpointermove = e => {
+  const dx = e.clientX - plot.getBoundingClientRect().left - left;
+  inspect(Math.round(dx / (right - left) * (view.length - 1)));
+};
+plot.onpointerleave = plot.onblur = hideTip;
+plot.onkeydown = e => {
+  if (e.key === "Escape") hideTip();
+  if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+    e.preventDefault();
+    inspect(active === undefined ? view.length-1 : active + (e.key === "ArrowLeft" ? -1 : 1));
+  }
+};
+draw();
+new ResizeObserver(draw).observe(plot);
+</script>
+</body>
+</html>

@@ -81,18 +81,23 @@ def main():
             raise ValueError(f"Empty split or invalid first sample: {split}")
         print(f"{split}: {dataset.num_events:,} events, {len(dataset):,} windows")
 
-    config["model_args"]["vae_checkpoint_path"] = str(base / "checkpoints/flowcast/ae_early_stopping_model.pt")
-    config["train_args"]["output_dir"] = str(base / "runs/met_sevir")
-    config["eval_args"]["output_dir"] = str(base / "outputs/met_sevir")
-    out = base / "configs/met_sevir_h20.yaml"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    content = yaml.safe_dump(config, sort_keys=False)
-    if out.exists():
-        if out.read_text(encoding="utf-8") != content:
-            raise FileExistsError(f"Existing config differs, left unchanged: {out}")
-    else:
-        out.write_text(content, encoding="utf-8")
-    print(f"Verified server config: {out}")
+    for name in ("met_sevir", "met_sevir_768"):
+        template = load_config(PROJECT_ROOT / "configs" / f"{name}.yaml")
+        template["data_args"].update(zarr_root=str(root), latent_store="vil_latent")
+        if template["data_args"] != data:
+            raise ValueError(f"Unverified data settings in {name}")
+        template["model_args"]["vae_checkpoint_path"] = str(base / "model/flowcast/ae_early_stopping_model.pt")
+        template["train_args"]["output_dir"] = str(base / "result/runs" / name)
+        template["eval_args"]["output_dir"] = str(base / "result/outputs" / name)
+        out = base / "result/configs" / f"{name}_h20.yaml"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        content = yaml.safe_dump(template, sort_keys=False)
+        if out.exists():
+            if out.read_text(encoding="utf-8") != content:
+                raise FileExistsError(f"Existing config differs, left unchanged: {out}")
+        else:
+            out.write_text(content, encoding="utf-8")
+        print(f"Verified server config: {out}")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,70 @@
+# SEVIR · MeT 768 多卡训练
+
+[训练进度](../metrics/README.md) · [配置模板](../configs/met_sevir_768.yaml) · [数据准备](h20_sevir.md)
+
+## 训练设置
+
+使用 13 帧历史 latent 预测下一帧。模型为 18 层 MeT，宽度 768，16 个注意力头，第 6 和 12 层使用记忆模块。可训练参数共 133,974,288 个。优化器为 AdamW，学习率 `1e-4`，混合精度为 BF16，EMA 衰减率为 0.999。
+
+每轮覆盖 51,447 个训练窗口和 13,710 个验证窗口。每次完整更新使用 408 个窗口。每轮最后一次更新只剩 39 个窗口，按实际样本数加权，合计 127 次参数更新。验证使用 EMA 权重，按全验证集样本数汇总损失。
+
+| GPU 数 | 每卡一次更新内的批次 | 梯度累积次数 | 完整更新样本数 |
+|---:|---|---:|---:|
+| 2 | 4 × 26 + 4 × 25 | 8 | 408 |
+| 4 | 2 × 26 + 2 × 25 | 4 | 408 |
+| 6 | 2 × 23 + 1 × 22 | 3 | 408 |
+| 8 | 1 × 26 + 1 × 25 | 2 | 408 |
+
+切换卡数时保留全局批量和学习率。6 卡使用 18 个小批次，其他卡数使用 16 个。分组方式和浮点计算顺序可能改变，结果不保证逐位相同。
+
+## 运行
+
+以下命令在 Linux 单机、仓库根目录执行。使用[数据准备指南](h20_sevir.md)中的依赖版本和验收生成的配置。若已有兼容环境及完整缓存，可以直接激活环境，设置 `MET_CONFIG` 指向按模板填写的本地配置。路径相对 YAML 解析。训练入口固定检查上述模型规模、数据划分和保存策略。
+
+```bash
+export SEVIR_BASE="${SEVIR_BASE:-$PWD/.sevir}"
+source "$SEVIR_BASE/env/met-sevir/bin/activate"
+export MET_CONFIG="$SEVIR_BASE/result/configs/met_sevir_768_h20.yaml"
+bash scripts/h20/run768.sh check
+```
+
+`check` 在 CPU 上抽样检查数据、模型规模、AE 文件和可用断点。新任务使用空输出目录。请将 `CUDA_VISIBLE_DEVICES` 设为调度器分配的设备列表，再依次运行下列命令。若集群已设置此变量，沿用其值即可。
+
+```bash
+bash scripts/h20/run768.sh probe
+bash scripts/h20/run768.sh start
+```
+
+- `probe` 在单独目录运行 3 次更新和 408 个验证窗口，不保存正式断点。双卡和四卡的预检要求单进程显存占比超过 80%，优先按进程实际占用计算，无法查询时使用 PyTorch 峰值预留显存。不同硬件需重新评估批量和显存。
+- `start` 在前台训练，建议在任务调度器或 tmux 中启动。启动脚本对当前输出目录加锁，避免两个进程同时写入。每个进程默认使用 8 个数据加载工作进程，可按 CPU 和内存资源调整 `num_workers`。
+- 每轮结束后在 `events.jsonl` 记录汇总值，Lightning 另存分段 CSV。预检记录与正式记录分开存放。
+
+## 暂停、换卡和恢复
+
+在另一个已激活环境的终端使用同一个 `MET_CONFIG`。
+
+```bash
+bash scripts/h20/run768.sh status
+bash scripts/h20/run768.sh pause
+```
+
+等待本轮验证和断点保存完成、原进程退出。重新分配 2、4、6 或 8 张卡后，用同一配置再次执行 `start`。脚本从最近有效轮次恢复，包括模型、EMA、AdamW 状态、训练进度和早停计数。意外中断后，未写入断点的轮次可能重跑。
+
+| 文件 | 保存规则 |
+|---|---|
+| `checkpoints/best.ckpt` | 验证损失严格低于历史最低值时更新 |
+| `checkpoints/last.ckpt` | 每 2 轮滚动更新，主动暂停、早停或到达上限时也保存 |
+| `checkpoints/epoch_100.ckpt`、`epoch_200.ckpt`、`epoch_300.ckpt` | 到达对应轮次时独立保留 |
+
+临时断点回读校验通过后再原子替换目标文件。恢复会检查配置、轮次与状态是否匹配，发现损坏会中止。仅使用自己信任的运行目录和断点。训练最多 300 轮，验证损失连续 32 轮未创新低则早停。
+
+## 评估与进度
+
+用最佳断点执行原仓库的滚动预报评估。下面的命令从当前配置中定位输出目录。
+
+```bash
+RUN_DIR=$(python -c 'import os; from met_lfm.config import load_config; print(load_config(os.environ["MET_CONFIG"])["train_args"]["output_dir"])')
+python eval.py --config "$MET_CONFIG" --checkpoint "$RUN_DIR/checkpoints/best.ckpt"
+```
+
+完整测试集上的 CSI、FSS、CRPS 等另行评估。训练快照只反映单步损失和耗时，更新方法见[指标说明](../metrics/README.md)。

@@ -8,3 +8,7 @@ checkpoints/
 *.ckpt
 *.pt
 *.zarr/
+
+# Local data, environments, checkpoints and machine-specific configuration
+.sevir/
+*.local.yaml

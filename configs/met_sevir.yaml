@@ -13,11 +13,11 @@ model_args:
   weight_decay: 0.0001
   use_ema: true
   ema_decay: 0.999
-  vae_checkpoint_path: D:/project/precipitation/chaosbench_precipitation_nowcasting/checkpoints/flowcast/ae_early_stopping_model.pt
+  vae_checkpoint_path: ../.sevir/model/flowcast/ae_early_stopping_model.pt
 
 data_args:
-  zarr_root: E:/Data/sevir/sevir-data-zarr
-  latent_store: vil_latent.from_server
+  zarr_root: ../.sevir/result/sevir-data-zarr
+  latent_store: vil_latent
   event_timestamps_path: ../assets/sevir/event_timestamps.json
   vil_missing_path: ../assets/sevir/event_vil_missing.json
   latent_stats_path: ../assets/sevir/flowcast_latent_stats.json

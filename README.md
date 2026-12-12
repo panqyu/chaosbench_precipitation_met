@@ -8,9 +8,17 @@
 
 [MeT 论文 §3](https://arxiv.org/html/2611.37432v1#S3)
 
+## SEVIR 训练进度
+
+[进度与指标说明](metrics/README.md) · [交互看板](metrics/index.html) · [逐轮 CSV](metrics/metrics.csv) · [训练配置](configs/met_sevir_768.yaml) · [多卡训练指南](docs/met_training.md)
+
+![MeT 训练损失、验证损失和每轮耗时](metrics/loss_curves.png)
+
+图中是 `dim=768` 正式训练的阶段快照。点开 HTML 后选择 **Download raw file**，下载后用浏览器打开即可查看每轮数值。下文介绍原有的基础配置。
+
 ## 环境与数据
 
-使用 Python 3.10 或更高版本。GPU 训练使用带 CUDA 的 PyTorch。现有兼容环境可直接运行；新环境在安装 PyTorch 后执行 `python -m pip install -r requirements.txt`。
+使用 Python 3.10 或更高版本。GPU 训练使用带 CUDA 的 PyTorch。现有兼容环境可直接运行。新环境在安装 PyTorch 后执行 `python -m pip install -r requirements.txt`。
 
 编辑 [configs/met_sevir.yaml](configs/met_sevir.yaml) 中的 `data_args.zarr_root`、`data_args.latent_store` 和 `model_args.vae_checkpoint_path`。配置的相对路径以 YAML 文件所在目录为基准。项目带有现有的事件时间戳、VIL 缺失率和 FlowCast latent 统计量。
 
@@ -20,18 +28,19 @@ zarr_root/
 └── <latent_store>/{storm,random}/{data.zarr,ids.zarr}
 ```
 
-原始 VIL 事件形状为 `[384,384,49]`，预计算 latent 事件形状为 `[49,4,48,48]`。默认配置指向本机完整的 `vil_latent.from_server`，集群上的常用目录名是 `vil_latent`。AE 使用 FlowCast 的 VIL checkpoint。
+原始 VIL 事件形状为 `[384,384,49]`，预计算 latent 事件形状为 `[49,4,48,48]`。模板从 `vil_latent` 读取完整缓存。AE 使用 FlowCast 的 VIL checkpoint。
 
 ### 在服务器上从 HDF5 恢复训练数据
 
-Ubuntu 22.04 的 8 卡 H20 服务器请使用 [环境安装、并行转换与验收指南](docs/h20_sevir.md)。配套脚本为 `scripts/transfer/h20.sh`，默认使用 `/data3/h20_docker_train` 下的目录。
+Ubuntu 22.04 的 8 卡 H20 服务器请使用 [环境安装、并行转换与验收指南](docs/h20_sevir.md)。配套脚本为 `scripts/transfer/h20.sh`，默认使用仓库内已忽略的 `.sevir/` 目录，可通过 `SEVIR_BASE` 指定存储位置。
 
 从仓库根目录运行以下命令。将三个路径替换为服务器上的实际位置。HDF5 根目录下应保留 `vil/<年份>/*.h5` 的原始层级。
 
 ```bash
-SEVIR_H5=/workspace/data/sevir/sevir-data
-SEVIR_ZARR=/workspace/data/sevir/sevir-data-zarr
-FLOWCAST_AE=/workspace/checkpoints/flowcast/ae_early_stopping_model.pt
+BASE="${SEVIR_BASE:-$PWD/.sevir}"
+SEVIR_H5="$BASE/data/sevir-data"
+SEVIR_ZARR="$BASE/result/sevir-data-zarr"
+FLOWCAST_AE="$BASE/model/flowcast/ae_early_stopping_model.pt"
 
 python scripts/transfer/h5_to_zarr.py --data-root "$SEVIR_H5" --output-root "$SEVIR_ZARR"
 python scripts/transfer/precompute_latents.py --zarr-root "$SEVIR_ZARR" --ae-ckpt "$FLOWCAST_AE" --device cuda
