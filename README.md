@@ -24,6 +24,8 @@ zarr_root/
 
 ### 在服务器上从 HDF5 恢复训练数据
 
+Ubuntu 22.04 的 8 卡 H20 服务器请使用 [环境安装、并行转换与验收指南](docs/h20_sevir.md)。配套脚本为 `scripts/transfer/h20.sh`，默认使用 `/data3/h20_docker_train` 下的目录。
+
 从仓库根目录运行以下命令。将三个路径替换为服务器上的实际位置。HDF5 根目录下应保留 `vil/<年份>/*.h5` 的原始层级。
 
 ```bash
