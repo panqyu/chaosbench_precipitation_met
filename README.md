@@ -1,4 +1,11 @@
-# ChaosBench MeT-LFM
+# MeT · SEVIR 降水临近预报
+
+[**查看最新训练进度**](https://github.com/panqyu/chaosbench_precipitation_met/tree/met-progress#readme) · [逐轮指标 CSV](https://github.com/panqyu/chaosbench_precipitation_met/blob/met-progress/metrics.csv) · [训练配置](configs/met_sevir_768.yaml) · [运行指南](docs/met_training.md)
+
+[![MeT 训练与验证损失](https://raw.githubusercontent.com/panqyu/chaosbench_precipitation_met/met-progress/loss_curves.png)](https://github.com/panqyu/chaosbench_precipitation_met/tree/met-progress#readme)
+
+<details>
+<summary>基础模型、数据准备与评估</summary>
 
 在 SEVIR VIL 上训练独立的 MeT 速度骨干。默认使用 13 帧历史 latent 生成下一帧，推理时连续滚动 12 次，得到 5–60 分钟的集合预报。
 
@@ -7,14 +14,6 @@
 - 训练使用预计算的 FlowCast AE latent。评估使用原始 VIL 作为真值，并使用冻结 AE 做观测编码和预报解码。
 
 [MeT 论文 §3](https://arxiv.org/html/2611.37432v1#S3)
-
-## SEVIR 训练进度
-
-[进度与指标说明](metrics/README.md) · [交互看板](metrics/index.html) · [逐轮 CSV](metrics/metrics.csv) · [训练配置](configs/met_sevir_768.yaml) · [多卡训练指南](docs/met_training.md)
-
-![MeT 训练损失、验证损失和每轮耗时](metrics/loss_curves.png)
-
-图中是 `dim=768` 正式训练的阶段快照。点开 HTML 后选择 **Download raw file**，下载后用浏览器打开即可查看每轮数值。下文介绍原有的基础配置。
 
 ## 环境与数据
 
@@ -75,3 +74,5 @@ python eval.py --config configs/met_sevir.yaml --checkpoint runs/smoke/checkpoin
 ```
 
 以上用一个训练 batch 和一个测试窗口验证入口、权重与 12 步滚动。正式实验使用完整的数据与采样预算。
+
+</details>

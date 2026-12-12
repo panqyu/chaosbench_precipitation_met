@@ -1,10 +1,15 @@
-# MeT · SEVIR 训练进度
+# MeT 训练进度
 
-[下载交互看板](https://github.com/panqyu/chaosbench_precipitation_met/raw/refs/heads/feature/met-training/metrics/index.html) · [逐轮指标 CSV](metrics.csv) · [训练配置](../configs/met_sevir_768.yaml) · [多卡训练指南](../docs/met_training.md)
+[**查看最新训练进度**](https://github.com/panqyu/chaosbench_precipitation_met/tree/met-progress#readme) · [逐轮指标 CSV](https://github.com/panqyu/chaosbench_precipitation_met/blob/met-progress/metrics.csv)
 
-![训练损失、验证损失、卡数切换和每轮耗时](loss_curves.png)
+进度页约每 2 分钟同步一次。每轮验证结束后，曲线新增一个点。
 
-这是截至图中轮次的快照。前 6 轮使用 2 卡，第 7 轮起切换到 4 卡，每次完整更新的全局批量保持 408。下载 [index.html](index.html) 后用浏览器打开，可悬停查看数值、单独显示一条曲线或下载逐轮数据。若 GitHub 显示的是源码，选择 **Download raw file**。
+[![MeT 训练与验证损失](https://raw.githubusercontent.com/panqyu/chaosbench_precipitation_met/met-progress/loss_curves.png)](https://github.com/panqyu/chaosbench_precipitation_met/tree/met-progress#readme)
+
+<details>
+<summary>早期快照与离线绘图说明</summary>
+
+本目录中的 [HTML](index.html)、[CSV](metrics.csv) 和 [图片](loss_curves.png) 是第 11 轮留档。后续训练进度统一发布在 [met-progress](https://github.com/panqyu/chaosbench_precipitation_met/tree/met-progress#readme)。
 
 ## 如何读图
 
@@ -29,3 +34,5 @@ python scripts/h20/export_metrics.py --csv snapshot.csv --browser "$BROWSER"
 ```
 
 脚本只更新本地 `index.html`、`metrics.csv` 和 `loss_curves.png`，不会自动提交或推送。HTML 内置图表和指标，无需联网。
+
+</details>
