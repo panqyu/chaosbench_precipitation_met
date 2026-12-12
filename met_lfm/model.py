@@ -1,0 +1,265 @@
+"""MeT velocity field and single-frame conditional flow matching."""
+
+import copy
+import math
+
+import lightning.pytorch as pl
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+
+class SpatialBlock(nn.Module):
+    """Pre-normalized ViT block with attention confined to one frame."""
+
+    def __init__(self, dim: int, num_heads: int):
+        super().__init__()
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+        self.attention_norm = nn.LayerNorm(dim)
+        self.qkv = nn.Linear(dim, 3 * dim)
+        self.attention_out = nn.Linear(dim, dim)
+        self.mlp = nn.Sequential(
+            nn.LayerNorm(dim),
+            nn.Linear(dim, 4 * dim),
+            nn.GELU(),
+            nn.Linear(4 * dim, dim),
+        )
+
+    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+        batch, length, dim = tokens.shape
+        qkv = self.qkv(self.attention_norm(tokens))
+        q, k, v = qkv.reshape(
+            batch, length, 3, self.num_heads, self.head_dim
+        ).permute(2, 0, 3, 1, 4).unbind()
+        spatial = F.scaled_dot_product_attention(q, k, v)
+        tokens = tokens + self.attention_out(spatial.transpose(1, 2).reshape(batch, length, dim))
+        return tokens + self.mlp(tokens)
+
+
+class TokenMemory(nn.Module):
+    """One GRU per depth, shared across spatial positions and time."""
+
+    def __init__(self, dim: int, memory_dim: int):
+        super().__init__()
+        self.input_norm = nn.LayerNorm(dim)
+        self.gru = nn.GRU(dim, memory_dim, batch_first=True)
+        self.state_norm = nn.LayerNorm(memory_dim)
+        self.readout = nn.Linear(memory_dim, dim)
+        nn.init.zeros_(self.readout.weight)
+        nn.init.zeros_(self.readout.bias)
+
+    def forward(
+        self, tokens: torch.Tensor, state: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        batch, time, patches, dim = tokens.shape
+        sequences = self.input_norm(tokens).transpose(1, 2).reshape(batch * patches, time, dim)
+        history, state = self.gru(sequences, state)
+        memory = self.readout(self.state_norm(history))
+        memory = memory.reshape(batch, patches, time, dim).transpose(1, 2)
+        return tokens + memory, state
+
+
+class MeTVelocityNet(nn.Module):
+    """Process the observed prefix and one noisy continuation with shared weights."""
+
+    def __init__(
+        self,
+        in_frames: int,
+        latent_size: int,
+        patch_size: int,
+        dim: int,
+        depth: int,
+        num_heads: int,
+        memory_layers: tuple[int, ...],
+        memory_dim: int,
+    ):
+        super().__init__()
+        if min(in_frames, latent_size, patch_size, dim, depth, num_heads, memory_dim) < 1:
+            raise ValueError("Frame count and MeT dimensions must be positive.")
+        if latent_size % patch_size or dim % num_heads:
+            raise ValueError("patch_size must divide latent_size and num_heads must divide dim.")
+        if dim < 2:
+            raise ValueError("dim must be at least 2 for the flow-time embedding.")
+        if not memory_layers or tuple(sorted(set(memory_layers))) != memory_layers:
+            raise ValueError("memory_layers must be non-empty, unique, and increasing.")
+        if memory_layers[0] < 1 or memory_layers[-1] > depth:
+            raise ValueError("memory_layers uses one-based spatial block indices within depth.")
+
+        self.in_frames = in_frames
+        self.latent_size = latent_size
+        self.patch_size = patch_size
+        self.patch_grid = latent_size // patch_size
+        self.dim = dim
+        self.memory_layers = memory_layers
+
+        patches = self.patch_grid**2
+        self.patch_embed = nn.Linear(4 * patch_size**2, dim)
+        self.spatial_embed = nn.Parameter(torch.empty(1, 1, patches, dim))
+        self.frame_embed = nn.Parameter(torch.empty(1, in_frames + 1, 1, dim))
+        nn.init.trunc_normal_(self.spatial_embed, std=0.02)
+        nn.init.trunc_normal_(self.frame_embed, std=0.02)
+
+        half = dim // 2
+        frequencies = torch.exp(-math.log(10000) * torch.arange(half) / half)
+        self.register_buffer("flow_frequencies", frequencies, persistent=False)
+        self.flow_embed = nn.Sequential(nn.Linear(2 * half, dim), nn.SiLU(), nn.Linear(dim, dim))
+        self.blocks = nn.ModuleList(SpatialBlock(dim, num_heads) for _ in range(depth))
+        self.memory = nn.ModuleDict({str(layer): TokenMemory(dim, memory_dim) for layer in memory_layers})
+        self.velocity_head = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, 4 * patch_size**2))
+
+    def _embed_frames(self, frames: torch.Tensor, start: int) -> torch.Tensor:
+        batch, time = frames.shape[:2]
+        grid, size = self.patch_grid, self.patch_size
+        patches = frames.reshape(batch, time, 4, grid, size, grid, size)
+        patches = patches.permute(0, 1, 3, 5, 2, 4, 6)
+        tokens = self.patch_embed(patches.reshape(batch, time, grid**2, 4 * size**2))
+        spatial = self.spatial_embed.to(dtype=tokens.dtype)
+        frame = self.frame_embed[:, start:start + time].to(dtype=tokens.dtype)
+        return tokens + spatial + frame
+
+    def _run_blocks(
+        self, tokens: torch.Tensor, prefix: tuple[torch.Tensor, ...] | None = None
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
+        states = []
+        for layer, spatial in enumerate(self.blocks, start=1):
+            tokens = spatial(tokens.flatten(0, 1)).reshape_as(tokens)
+            key = str(layer)
+            if key in self.memory:
+                state = None if prefix is None else prefix[len(states)]
+                tokens, state = self.memory[key](tokens, state)
+                states.append(state)
+            if prefix is None and layer == self.memory_layers[-1]:
+                break
+        return tokens, tuple(states)
+
+    def encode_history(self, history: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        expected = (self.in_frames, 4, self.latent_size, self.latent_size)
+        if history.ndim != 5 or history.shape[1:] != expected:
+            raise ValueError(f"Expected history shape [B, {expected}], got {tuple(history.shape)}.")
+        _, prefix = self._run_blocks(self._embed_frames(history, start=0))
+        return prefix
+
+    def predict_velocity(
+        self, x_s: torch.Tensor, flow_time: torch.Tensor, prefix: tuple[torch.Tensor, ...]
+    ) -> torch.Tensor:
+        batch = x_s.shape[0]
+        tokens = self._embed_frames(x_s[:, None], start=self.in_frames)
+        angles = 1000.0 * flow_time.float()[:, None] * self.flow_frequencies.float()
+        time_features = torch.cat((angles.cos(), angles.sin()), dim=-1)
+        time_embed = self.flow_embed(time_features.to(dtype=self.flow_embed[0].weight.dtype))
+        tokens, _ = self._run_blocks(tokens + time_embed[:, None, None].to(tokens.dtype), prefix)
+
+        patches = self.velocity_head(tokens[:, 0])
+        grid, size = self.patch_grid, self.patch_size
+        frames = patches.reshape(batch, grid, grid, 4, size, size)
+        return frames.permute(0, 3, 1, 4, 2, 5).reshape(batch, 4, self.latent_size, self.latent_size)
+
+    def forward(self, history: torch.Tensor, x_s: torch.Tensor, flow_time: torch.Tensor) -> torch.Tensor:
+        return self.predict_velocity(x_s, flow_time, self.encode_history(history))
+
+
+class MeTLFM(pl.LightningModule):
+    """Train on normalized latent windows and roll forward one sampled frame at a time."""
+
+    def __init__(self, model_args: dict, data_args: dict):
+        super().__init__()
+        self.save_hyperparameters()
+        self.in_frames = int(data_args.get("in_frames", 13))
+        self.out_frames = data_args.get("out_frames", 1)
+        if self.out_frames != 1:
+            raise ValueError("MeTLFM training requires data_args.out_frames = 1.")
+        self.latent_size = int(model_args.get("latent_size", 48))
+        self.fm_sigma = float(model_args.get("fm_sigma", 0.01))
+        self.sample_steps = int(model_args.get("sample_steps", 10))
+        self.learning_rate = float(model_args.get("learning_rate", 1e-4))
+        self.weight_decay = float(model_args.get("weight_decay", 1e-4))
+        self.use_ema = bool(model_args.get("use_ema", True))
+        self.ema_decay = float(model_args.get("ema_decay", 0.999))
+        if self.fm_sigma < 0 or self.sample_steps < 1 or not 0 <= self.ema_decay < 1:
+            raise ValueError("Expected fm_sigma >= 0, sample_steps >= 1, and 0 <= ema_decay < 1.")
+
+        self.velocity = MeTVelocityNet(
+            in_frames=self.in_frames,
+            latent_size=self.latent_size,
+            patch_size=int(model_args.get("patch_size", 2)),
+            dim=int(model_args.get("dim", 192)),
+            depth=int(model_args.get("depth", 6)),
+            num_heads=int(model_args.get("num_heads", 6)),
+            memory_layers=tuple(model_args.get("memory_layers", [2, 4])),
+            memory_dim=int(model_args.get("memory_dim", 96)),
+        )
+        self.ema = copy.deepcopy(self.velocity).requires_grad_(False) if self.use_ema else None
+
+    def forward(self, history: torch.Tensor, x_s: torch.Tensor, flow_time: torch.Tensor) -> torch.Tensor:
+        return self.velocity(history, x_s, flow_time)
+
+    def _flow_loss(
+        self, batch: tuple[torch.Tensor, torch.Tensor], velocity: MeTVelocityNet
+    ) -> torch.Tensor:
+        history, future = batch
+        if future.ndim != 5 or future.shape[1:] != (1, 4, self.latent_size, self.latent_size):
+            raise ValueError("Expected a single normalized target latent [B, 1, 4, H, W].")
+        target = future[:, 0]
+        noise = torch.randn_like(target)
+        time = torch.rand(target.shape[0], device=target.device)
+        x_s = torch.lerp(noise, target, time.to(target.dtype)[:, None, None, None])
+        if self.fm_sigma > 0:
+            x_s = x_s + self.fm_sigma * torch.randn_like(x_s)
+        prediction = velocity(history, x_s, time)
+        return F.mse_loss(prediction.float(), (target - noise).float())
+
+    def training_step(self, batch: tuple[torch.Tensor, torch.Tensor], batch_idx: int) -> torch.Tensor:
+        loss = self._flow_loss(batch, self.velocity)
+        self.log("train_loss", loss, on_step=True, on_epoch=True, sync_dist=True)
+        return loss
+
+    def validation_step(self, batch: tuple[torch.Tensor, torch.Tensor], batch_idx: int) -> torch.Tensor:
+        loss = self._flow_loss(batch, self.ema if self.ema is not None else self.velocity)
+        self.log("val_loss", loss, on_step=False, on_epoch=True, sync_dist=True)
+        return loss
+
+    def configure_optimizers(self) -> torch.optim.Optimizer:
+        return torch.optim.AdamW(
+            self.velocity.parameters(), lr=self.learning_rate, weight_decay=self.weight_decay
+        )
+
+    def optimizer_step(self, epoch, batch_idx, optimizer, optimizer_closure=None):
+        super().optimizer_step(epoch, batch_idx, optimizer, optimizer_closure)
+        if self.ema is not None:
+            with torch.no_grad():
+                for avg, current in zip(self.ema.parameters(), self.velocity.parameters()):
+                    avg.lerp_(current, 1.0 - self.ema_decay)
+
+    @torch.no_grad()
+    def forecast_latents(
+        self,
+        history: torch.Tensor,
+        n_frames: int,
+        steps: int | None = None,
+        generator: torch.Generator | None = None,
+        use_ema: bool | None = None,
+    ) -> torch.Tensor:
+        """Return normalized latents [B, n_frames, 4, H, W] from a normalized history."""
+        steps = self.sample_steps if steps is None else steps
+        if n_frames < 1 or steps < 1:
+            raise ValueError("n_frames and steps must be positive.")
+        use_ema = self.use_ema if use_ema is None else use_ema
+        if use_ema and self.ema is None:
+            raise ValueError("EMA forecasting requires a model configured with use_ema=True.")
+        net = self.ema if use_ema else self.velocity
+
+        predictions = []
+        dt = 1.0 / steps
+        for _ in range(n_frames):
+            prefix = net.encode_history(history)
+            x = torch.randn(
+                history[:, -1].shape, device=history.device, dtype=history.dtype, generator=generator
+            )
+            for step in range(steps):
+                flow_time = torch.full((x.shape[0],), step * dt, device=x.device, dtype=torch.float32)
+                x = x + dt * net.predict_velocity(x, flow_time, prefix)
+            predictions.append(x)
+            history = torch.cat((history[:, 1:], x[:, None]), dim=1)
+
+        return torch.stack(predictions, dim=1)
