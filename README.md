@@ -1,18 +1,62 @@
-# ChaosBench MeT-LFM
+# ChaosBench · SEVIR 降水临近预报
 
-在 SEVIR VIL 上训练独立的 MeT 速度骨干。默认使用 13 帧历史 latent 生成下一帧，推理时连续滚动 12 次，得到 5–60 分钟的集合预报。
+给定 13 帧历史雷达观测，模型每次生成下一帧，再将预测加入滑动窗口。连续滚动 12 次，得到未来 5–60 分钟、间隔 5 分钟的 VIL 集合预报。
 
-- 每帧使用同一组 ViT 空间块。默认在第 2、4 层插入 PreLN-GRU，每个插入深度和 patch 位置有自己的状态。
-- 每个预报步编码最近 13 帧一次，在该帧的各 Euler 求值中复用状态。完成采样后，将该成员生成的归一化 latent 加入滑窗。
-- 训练使用预计算的 FlowCast AE latent。评估使用原始 VIL 作为真值，并使用冻结 AE 做观测编码和预报解码。
+| 速度骨干 | 历史信息如何参与预测 | 配置 |
+| --- | --- | --- |
+| [Looped-DiT](met_lfm/looped_dit.py) | 历史和带噪目标通过双流联合注意力交互，两个核心块共享权重、循环四轮 | [looped_dit_sevir.yaml](configs/looped_dit_sevir.yaml) |
+| [MeT](met_lfm/model.py)（默认） | 对各帧使用相同的 ViT 空间块，在第 2、4 层插入 PreLN-GRU，逐位置维护历史状态 | [met_sevir.yaml](configs/met_sevir.yaml) |
 
-[MeT 论文 §3](https://arxiv.org/html/2611.37432v1#S3)
+两种模型共用 FlowCast AE、latent 归一化、条件流匹配（CFM）和评估指标。训练读取预计算的 VIL latent。评估读取原始 VIL，由冻结的 AE 编码历史观测、解码预测帧。
+
+## Looped-DiT 雷达预报
+
+### 快速开始
+
+先按[环境与数据](#环境与数据)准备数据。示例配置从 `.sevir/result/sevir-data-zarr` 读取 `vil_latent` 和 `vil`，评估还需要 `.sevir/model/flowcast/ae_early_stopping_model.pt`。如需使用其他路径，可将配置复制为 `configs/looped_dit_sevir.local.yaml`，修改 `data_args.zarr_root`、`data_args.latent_store` 和 `model_args.vae_checkpoint_path`，并在以下命令中换用该文件。
+
+```bash
+python train.py --config configs/looped_dit_sevir.yaml
+python eval.py --config configs/looped_dit_sevir.yaml --checkpoint runs/looped_dit_sevir/checkpoints/last.ckpt
+```
+
+`last.ckpt` 是最近保存的 checkpoint。若要评估验证集速度 MSE 最低的权重，使用同目录下以 epoch、step 和 val_loss 命名的文件。默认评估结果写入 `outputs/looped_dit_sevir/metrics.json`。
+
+### 双流与共享核心
+
+```mermaid
+flowchart TB
+    H["13 帧历史 latent<br/>按时间合并成 52 通道"] --> HE["2×2 分块 · 历史预编码 × 2"]
+    X["单帧带噪 latent<br/>4 通道"] --> XE["2×2 分块 · 加入流时间 t"]
+    HE --> P["前置双流块 × 2"]
+    XE --> P
+    P --> C["共享核心 A → B<br/>联合注意力 + XSA"]
+    C -->|"两路隐状态进入下一轮，共 4 轮"| C
+    C -->|"训练每轮读出，推理只读末轮"| D["后置双流块 × 2"]
+    D --> V["目标流 → 速度头<br/>还原为 4 × 48 × 48"]
+```
+
+两路特征分别有 576 个 192 维 token。每个双流块将它们拼成长度 1,152 的序列，用 2D RoPE 和 6 头联合注意力交互，再分别更新。只有共享核心启用 XSA，去除注意力输出中与当前 token 自身 value 向量平行的分量。
+
+- **共享权重**　`loop_split: [2, 2, 2]` 指前置、核心和后置的双流块数。核心 A 和 B 各有独立参数，四轮重复使用同一对 A、B。推理每次速度求值共执行 12 个双流块，另有两层历史预编码，每个预报帧只计算一次。
+- **深监督**　训练时每一轮的隐状态都经过同一组后置块和速度头。四个出口预测同一个速度目标 `target - noise`。损失为末轮 MSE 加前三轮 MSE 的均值。下一轮直接接收双流隐状态，速度预测只用于读出。关闭 `deep_supervision`、只循环一次或进行验证时，仅计算末轮 MSE。
+- **预报时效**　`--loops` 控制一次速度求值中的核心循环次数，`--steps` 控制每帧的 Euler 积分步数，`--rollout` 控制生成的未来帧数。默认依次为 4、10、12。
+
+用同一份权重将核心减至两轮，保持 10 步 Euler 和 12 帧滚动，结果另存以便对比。
+
+```bash
+python eval.py --config configs/looped_dit_sevir.yaml --checkpoint runs/looped_dit_sevir/checkpoints/last.ckpt --loops 2 --steps 10 --rollout 12 --output-dir outputs/looped_dit_k2_s10
+```
+
+[雷达适配代码](met_lfm/looped_dit.py) 基于 [OpenSenseNova/Looped-DiT](https://github.com/OpenSenseNova/Looped-DiT/tree/18ad35c0e35857fd3de8ba2fa8be8e0ac27eb341)，保留[上游 MIT 许可](met_lfm/Looped-DiT.LICENSE)。历史雷达流替代文本条件，目标流直接预测 latent 速度，需在 SEVIR 上训练。上游文生图权重与此结构不兼容。
+
+相关论文 · [Looped Diffusion Transformer](https://arxiv.org/abs/2609.40305) · [MeT §3](https://arxiv.org/html/2611.37432v1#S3) · [FlowCast](https://arxiv.org/abs/2511.09731)
 
 ## 环境与数据
 
 使用 Python 3.10 或更高版本。GPU 训练使用带 CUDA 的 PyTorch。现有兼容环境可直接运行；新环境在安装 PyTorch 后执行 `python -m pip install -r requirements.txt`。
 
-编辑 [configs/met_sevir.yaml](configs/met_sevir.yaml) 中的 `data_args.zarr_root`、`data_args.latent_store` 和 `model_args.vae_checkpoint_path`。配置的相对路径以 YAML 文件所在目录为基准。项目带有现有的事件时间戳、VIL 缺失率和 FlowCast latent 统计量。
+编辑所选模型配置中的 `data_args.zarr_root`、`data_args.latent_store` 和 `model_args.vae_checkpoint_path`。配置的相对路径以 YAML 文件所在目录为基准。项目带有现有的事件时间戳、VIL 缺失率和 FlowCast latent 统计量。
 
 ```text
 zarr_root/
@@ -20,7 +64,7 @@ zarr_root/
 └── <latent_store>/{storm,random}/{data.zarr,ids.zarr}
 ```
 
-原始 VIL 事件形状为 `[384,384,49]`，预计算 latent 事件形状为 `[49,4,48,48]`。默认配置指向本机完整的 `vil_latent.from_server`，集群上的常用目录名是 `vil_latent`。AE 使用 FlowCast 的 VIL checkpoint。
+原始 VIL 事件形状为 `[384,384,49]`，预计算 latent 事件形状为 `[49,4,48,48]`。MeT 示例使用 `vil_latent.from_server`，Looped-DiT 示例使用 `vil_latent`。请与实际缓存目录名保持一致。AE 使用 FlowCast 的 VIL checkpoint。
 
 ### 在服务器上从 HDF5 恢复训练数据
 
@@ -41,7 +85,7 @@ python scripts/transfer/precompute_latents.py --zarr-root "$SEVIR_ZARR" --ae-ckp
 
 小样验证可用单独的输出根目录，并给两个脚本加 `--event-types storm --limit-events 2`。两个脚本都按事件类别完成后再发布，同名输出已存在时会报错。如果已完成 `storm`，可指定 `--event-types random` 继续。
 
-## 训练
+## MeT 训练
 
 ```powershell
 python train.py --config configs/met_sevir.yaml
@@ -49,7 +93,7 @@ python train.py --config configs/met_sevir.yaml
 
 日志和 checkpoint 写入 `runs/met_sevir/`。训练阶段通过验证集单步 velocity MSE 选点，`checkpoints/last.ckpt` 可用于恢复。使用 `--resume-from-checkpoint` 传入完整 checkpoint。
 
-## 评估
+## MeT 评估
 
 ```powershell
 python eval.py --config configs/met_sevir.yaml --checkpoint runs/met_sevir/checkpoints/last.ckpt

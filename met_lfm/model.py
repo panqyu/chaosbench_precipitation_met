@@ -8,6 +8,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from met_lfm.looped_dit import LoopedDiTVelocityNet
+
 
 class SpatialBlock(nn.Module):
     """Pre-normalized ViT block with attention confined to one frame."""
@@ -179,23 +181,39 @@ class MeTLFM(pl.LightningModule):
         if self.fm_sigma < 0 or self.sample_steps < 1 or not 0 <= self.ema_decay < 1:
             raise ValueError("Expected fm_sigma >= 0, sample_steps >= 1, and 0 <= ema_decay < 1.")
 
-        self.velocity = MeTVelocityNet(
+        backbone = model_args.get("backbone", "met")
+        common = dict(
             in_frames=self.in_frames,
             latent_size=self.latent_size,
             patch_size=int(model_args.get("patch_size", 2)),
             dim=int(model_args.get("dim", 192)),
-            depth=int(model_args.get("depth", 6)),
             num_heads=int(model_args.get("num_heads", 6)),
-            memory_layers=tuple(model_args.get("memory_layers", [2, 4])),
-            memory_dim=int(model_args.get("memory_dim", 96)),
         )
+        self.deep_supervision = False
+        if backbone == "met":
+            self.velocity = MeTVelocityNet(
+                **common,
+                depth=int(model_args.get("depth", 6)),
+                memory_layers=tuple(model_args.get("memory_layers", [2, 4])),
+                memory_dim=int(model_args.get("memory_dim", 96)),
+            )
+        elif backbone == "looped_dit":
+            self.velocity = LoopedDiTVelocityNet(
+                **common,
+                loop_split=tuple(model_args.get("loop_split", [2, 2, 2])),
+                num_loops=int(model_args.get("num_loops", 4)),
+                use_xsa=bool(model_args.get("use_xsa", True)),
+            )
+            self.deep_supervision = model_args.get("deep_supervision", True) and self.velocity.num_loops > 1
+        else:
+            raise ValueError(f"Unknown velocity backbone: {backbone}")
         self.ema = copy.deepcopy(self.velocity).requires_grad_(False) if self.use_ema else None
 
     def forward(self, history: torch.Tensor, x_s: torch.Tensor, flow_time: torch.Tensor) -> torch.Tensor:
         return self.velocity(history, x_s, flow_time)
 
     def _flow_loss(
-        self, batch: tuple[torch.Tensor, torch.Tensor], velocity: MeTVelocityNet
+        self, batch: tuple[torch.Tensor, torch.Tensor], velocity: nn.Module, *, supervise_exits=False
     ) -> torch.Tensor:
         history, future = batch
         if future.ndim != 5 or future.shape[1:] != (1, 4, self.latent_size, self.latent_size):
@@ -206,11 +224,16 @@ class MeTLFM(pl.LightningModule):
         x_s = torch.lerp(noise, target, time.to(target.dtype)[:, None, None, None])
         if self.fm_sigma > 0:
             x_s = x_s + self.fm_sigma * torch.randn_like(x_s)
-        prediction = velocity(history, x_s, time)
-        return F.mse_loss(prediction.float(), (target - noise).float())
+        v_target = (target - noise).float()
+        if supervise_exits:
+            predictions = velocity(history, x_s, time, return_exits=True)
+            losses = [F.mse_loss(v.float(), v_target) for v in predictions]
+            # Upstream final_plus_mean. Validation always scores the last exit alone.
+            return losses[-1] + torch.stack(losses[:-1]).mean()
+        return F.mse_loss(velocity(history, x_s, time).float(), v_target)
 
     def training_step(self, batch: tuple[torch.Tensor, torch.Tensor], batch_idx: int) -> torch.Tensor:
-        loss = self._flow_loss(batch, self.velocity)
+        loss = self._flow_loss(batch, self.velocity, supervise_exits=self.deep_supervision)
         self.log("train_loss", loss, on_step=True, on_epoch=True, sync_dist=True)
         return loss
 

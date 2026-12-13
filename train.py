@@ -1,4 +1,4 @@
-"""Train the standalone MeT-LFM on precomputed SEVIR VIL latents."""
+"""Train a latent flow velocity backbone on precomputed SEVIR VIL latents."""
 
 import argparse
 import sys
