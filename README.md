@@ -52,6 +52,41 @@ python eval.py --config configs/looped_dit_sevir.yaml --checkpoint runs/looped_d
 
 相关论文 · [Looped Diffusion Transformer](https://arxiv.org/abs/2609.40305) · [MeT §3](https://arxiv.org/html/2611.37432v1#S3) · [FlowCast](https://arxiv.org/abs/2511.09731)
 
+## 在 SEVIR 验证集比较 MeT 和 Looped-DiT
+
+训练日志中的 `val_loss` 是下一帧的潜空间速度 MSE。要比较未来一小时的雷达预报，使用 `eval.py` 读取原始 `vil`，以 13 帧历史分别生成未来 12 帧，再与同一窗口的真实 VIL 比较。保留训练配置中的 `out_frames: 1`。
+
+### 同时评估两份权重
+
+从仓库根目录运行。前一组配置和权重属于 MeT，后一组属于 Looped-DiT。示例对应仓库自带的小模型，评估大模型时换成各自的训练 YAML 和对应 checkpoint。
+
+```bash
+python eval.py --split val \
+  --config configs/met_sevir.yaml --checkpoint runs/met_sevir/checkpoints/last.ckpt \
+  --compare-config configs/looped_dit_sevir.yaml --compare-checkpoint runs/looped_dit_sevir/checkpoints/last.ckpt \
+  --rollout 12 --members 4 --steps 10 --seed 42
+```
+
+- 首次可加 `--limit-samples 2` 检查流程。它按时间顺序取前两个窗口，可能来自同一事件。正式比较时去掉该参数。默认验证期为 2019 年 1 月 1 日至 5 月 31 日。按完整原始数据、1% 缺失率上限和默认步长，本机验证集有 3,070 个事件、10,910 个窗口。
+- 两份配置应指向相同的 VIL 数据、事件信息、FlowCast AE 和归一化统计量，并使用相同的 EMA 设置。程序每批只编码一次历史，两模型按相同的种子生成配对噪声，各自滚动预测。采样参数、批量和设备以命令行及第一份 YAML 为准。`--loops` 仅改变 Looped-DiT 的循环次数。
+- 服务器上的 MeT-768 可用其训练 YAML 和 `checkpoints/best.ckpt`。251M Looped-DiT 用正式训练时保存的 `formal_4gpu.local.yaml` 和 `checkpoints/` 中按验证损失选出的文件。两边尽量使用相同选点规则。`last.ckpt` 表示最近保存的一轮。
+- 默认双模型使用验证集，输出到 MeT 评估目录同级的 `compare_val/<时间戳>/`。显式指定 `--output-dir` 时直接写入该目录。报告给出总体 CSI-M、16×16 池化 CSI-M、POD、FAR、HSS、FSS、MSE、CRPS，以及各阈值 CSI 和 5–60 分钟的逐时效表现。
+
+| 文件 | 内容 |
+|---|---|
+| `comparison.md` | 中文对比表，差值为 Looped-DiT 减 MeT |
+| `comparison.json` | 评估参数、权重路径、两模型得分和差值。未定义的指标及其差值写为 `null` |
+| `met/metrics.json`、`looped_dit/metrics.json` | 各模型的完整逐时效、逐阈值和逐尺度指标 |
+
+### 只评估一个模型
+
+在现有单模型命令后加 `--split val` 即可。省略 `--split` 时，单模型沿用 YAML 的划分，仓库模板默认为 `test`。用命令行从测试集切换到验证集时，默认将结果写入原评估目录下的 `val/metrics.json`。
+
+```bash
+python eval.py --split val --config configs/met_sevir.yaml --checkpoint runs/met_sevir/checkpoints/last.ckpt
+python eval.py --split val --config configs/looped_dit_sevir.yaml --checkpoint runs/looped_dit_sevir/checkpoints/last.ckpt
+```
+
 ## 环境与数据
 
 使用 Python 3.10 或更高版本。GPU 训练使用带 CUDA 的 PyTorch。现有兼容环境可直接运行；新环境在安装 PyTorch 后执行 `python -m pip install -r requirements.txt`。
