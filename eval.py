@@ -1,4 +1,4 @@
-"""Evaluate independent autoregressive MeT ensembles on original SEVIR VIL."""
+"""Evaluate autoregressive latent flow ensembles on original SEVIR VIL."""
 
 import argparse
 import json
@@ -30,6 +30,7 @@ def parse_args():
     parser.add_argument("--limit-samples", type=_positive_int)
     parser.add_argument("--device")
     parser.add_argument("--steps", type=_positive_int, help="Euler steps per forecast frame.")
+    parser.add_argument("--loops", type=_positive_int, help="Looped-DiT core passes per velocity call.")
     parser.add_argument("--rollout", type=_positive_int, help="Total forecast frames per member.")
     parser.add_argument("--members", type=_positive_int, help="Ensemble size.")
     parser.add_argument("--batch-size", type=_positive_int)
@@ -41,6 +42,11 @@ def main():
     args = parse_args()
     config = load_config(args.config)
     model_args = config["model_args"]
+    backbone = model_args.get("backbone", "met")
+    if args.loops is not None:
+        if backbone != "looped_dit":
+            raise ValueError("--loops requires the looped_dit backbone.")
+        model_args["num_loops"] = args.loops
     data_args = config["data_args"]
     eval_args = config["eval_args"]
     rollout = args.rollout or eval_args.get("rollout", 12)
@@ -112,6 +118,8 @@ def main():
         metrics.update((truth * 255).clamp_(0, 255), (predictions * 255).clamp_(0, 255))
 
     results = metrics.finalize()
+    if backbone == "looped_dit":
+        results.update(backbone=backbone, num_loops=model.velocity.num_loops)
     results.update(
         checkpoint=str(args.checkpoint.resolve()),
         thresholds=list(THRESHOLDS),
