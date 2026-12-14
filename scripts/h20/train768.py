@@ -17,7 +17,7 @@ from lightning.pytorch.strategies import DDPStrategy
 from torch.utils.data import BatchSampler, DataLoader, DistributedSampler, Subset
 
 from met_lfm.config import load_config
-from met_lfm.data import build_dataset
+from met_lfm.data import build_dataset, build_train_dataset
 from met_lfm.model import MeTLFM
 
 WORLDS = (2, 4, 6, 8)
@@ -103,6 +103,11 @@ class PlanMeT(MeTLFM):
             raise RuntimeError(f"{name}: expected {expected} windows, got {int(count)}")
         self.log(name, (total / count).float(), on_step=False, on_epoch=True, sync_dist=True, batch_size=1)
 
+    def _log_train_terms(self, terms, batch_size):
+        # Unequal shards: sum each batch's contribution to the global sample mean.
+        weighted = {name: value.double() * (batch_size / self.n_train) for name, value in terms.items()}
+        self.log_dict(weighted, on_step=False, on_epoch=True, reduce_fx="sum", sync_dist=True)
+
     def on_train_epoch_end(self):
         self._log_stats("train_loss", self.tr_stats, self.n_train)
 
@@ -111,7 +116,7 @@ class PlanMeT(MeTLFM):
 
     def training_step(self, batch, batch_idx):
         self._batch_seed(batch_idx, False)
-        loss = self._flow_loss(batch, self.velocity)
+        loss = self._flow_loss(batch, self.velocity, train_aux=True)
         n = len(batch[0])
         self.tr_stats[0].add_(loss.detach().double(), alpha=n)
         self.tr_stats[1].add_(n)
@@ -344,7 +349,8 @@ def production_config(path):
 
 
 def datasets(cfg):
-    train, val = [build_dataset(cfg["data_args"], split, latents=True) for split in ("train", "val")]
+    train = build_train_dataset(cfg)
+    val = build_dataset(cfg["data_args"], "val", latents=True)
     if (len(train), len(val)) != (N_TRAIN, N_VAL):
         raise ValueError("SEVIR split sizes changed")
     return train, val
@@ -359,10 +365,10 @@ def preflight(cfg):
         raise ValueError(f"Parameter count {params}")
     if not Path(cfg["model_args"]["vae_checkpoint_path"]).is_file():
         raise FileNotFoundError("Missing FlowCast AE")
-    for ds in (train, val):
+    for ds, frames in ((train, 2 if model.rollout_weight else 1), (val, 1)):
         for i in (0, len(ds)//2, len(ds)-1):
             x, y = (torch.from_numpy(a) for a in ds[i])
-            assert x.shape == (13,4,48,48) and y.shape == (1,4,48,48)
+            assert x.shape == (13,4,48,48) and y.shape == (frames,4,48,48)
             assert torch.isfinite(x).all() and torch.isfinite(y).all()
     out = Path(cfg["train_args"]["output_dir"])
     out.parent.mkdir(parents=True, exist_ok=True)

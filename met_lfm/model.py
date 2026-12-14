@@ -7,8 +7,17 @@ import lightning.pytorch as pl
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 
 from met_lfm.looped_dit import LoopedDiTVelocityNet
+
+
+def fourier_ap_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    pred_fft = torch.fft.fft2(pred.float(), norm="ortho")
+    target_fft = torch.fft.fft2(target.float(), norm="ortho")
+    amplitude = (pred_fft.abs() - target_fft.abs()).abs().mean()
+    phase = pred_fft.angle() - target_fft.angle()
+    return amplitude * (1 + torch.atan2(phase.sin(), phase.cos()).abs().mean())
 
 
 class SpatialBlock(nn.Module):
@@ -182,6 +191,13 @@ class MeTLFM(pl.LightningModule):
             raise ValueError("Expected fm_sigma >= 0, sample_steps >= 1, and 0 <= ema_decay < 1.")
 
         backbone = model_args.get("backbone", "met")
+        self.fourier_ap_weight = float(model_args.get("fourier_ap_weight", 0))
+        self.rollout_weight = float(model_args.get("rollout_weight", 0))
+        weights = (self.fourier_ap_weight, self.rollout_weight)
+        if not all(math.isfinite(w) and w >= 0 for w in weights):
+            raise ValueError("Auxiliary loss weights must be finite and nonnegative.")
+        if backbone != "met" and any(weights):
+            raise ValueError("Fourier AP and two-step rollout training require the MeT backbone.")
         common = dict(
             in_frames=self.in_frames,
             latent_size=self.latent_size,
@@ -212,13 +228,8 @@ class MeTLFM(pl.LightningModule):
     def forward(self, history: torch.Tensor, x_s: torch.Tensor, flow_time: torch.Tensor) -> torch.Tensor:
         return self.velocity(history, x_s, flow_time)
 
-    def _flow_loss(
-        self, batch: tuple[torch.Tensor, torch.Tensor], velocity: nn.Module, *, supervise_exits=False
-    ) -> torch.Tensor:
-        history, future = batch
-        if future.ndim != 5 or future.shape[1:] != (1, 4, self.latent_size, self.latent_size):
-            raise ValueError("Expected a single normalized target latent [B, 1, 4, H, W].")
-        target = future[:, 0]
+    def _flow_step(self, history, target, velocity, *, supervise_exits=False, recompute=False):
+        """Draw a fresh CFM path for one lead time."""
         noise = torch.randn_like(target)
         time = torch.rand(target.shape[0], device=target.device)
         x_s = torch.lerp(noise, target, time.to(target.dtype)[:, None, None, None])
@@ -229,11 +240,50 @@ class MeTLFM(pl.LightningModule):
             predictions = velocity(history, x_s, time, return_exits=True)
             losses = [F.mse_loss(v.float(), v_target) for v in predictions]
             # Upstream final_plus_mean. Validation always scores the last exit alone.
-            return losses[-1] + torch.stack(losses[:-1]).mean()
-        return F.mse_loss(velocity(history, x_s, time).float(), v_target)
+            return losses[-1] + torch.stack(losses[:-1]).mean(), None, None
+        if recompute:
+            # Avoid retaining two full MeT graphs for the two supervised passes.
+            pred = checkpoint(velocity, history, x_s, time, use_reentrant=False)
+        else:
+            pred = velocity(history, x_s, time)
+        return F.mse_loss(pred.float(), v_target), noise, pred
+
+    def _flow_loss(
+        self, batch: tuple[torch.Tensor, torch.Tensor], velocity: nn.Module, *,
+        supervise_exits=False, train_aux=False,
+    ) -> torch.Tensor:
+        history, future = batch
+        rollout = train_aux and self.rollout_weight > 0
+        frames = 2 if rollout else 1
+        if future.ndim != 5 or future.shape[1:] != (frames, 4, self.latent_size, self.latent_size):
+            raise ValueError(f"Expected normalized target latents [B, {frames}, 4, H, W].")
+        loss, noise, pred = self._flow_step(
+            history, future[:, 0], velocity, supervise_exits=supervise_exits, recompute=rollout
+        )
+        if not train_aux or not (self.fourier_ap_weight or rollout):
+            return loss
+
+        terms = {"train_fm_loss": loss.detach()}
+        if self.fourier_ap_weight:
+            ap = fourier_ap_loss(noise.float() + pred.float(), future[:, 0])
+            terms["train_ap_loss"] = ap.detach()
+            loss = loss + self.fourier_ap_weight * ap
+        if rollout:
+            # The CFM input above contains the true first frame. Only roll in a
+            # fresh, no-grad forecast from history and independent Gaussian noise.
+            first = self.forecast_latents(history, n_frames=1, use_ema=False)
+            shifted = torch.cat((history[:, 1:], first), dim=1)
+            second, _, _ = self._flow_step(shifted, future[:, 1], velocity, recompute=True)
+            terms["train_rollout_loss"] = second.detach()
+            loss = loss + self.rollout_weight * second
+        self._log_train_terms(terms, len(history))
+        return loss
+
+    def _log_train_terms(self, terms, batch_size):
+        self.log_dict(terms, on_step=False, on_epoch=True, sync_dist=True, batch_size=batch_size)
 
     def training_step(self, batch: tuple[torch.Tensor, torch.Tensor], batch_idx: int) -> torch.Tensor:
-        loss = self._flow_loss(batch, self.velocity, supervise_exits=self.deep_supervision)
+        loss = self._flow_loss(batch, self.velocity, supervise_exits=self.deep_supervision, train_aux=True)
         self.log("train_loss", loss, on_step=True, on_epoch=True, sync_dist=True)
         return loss
 

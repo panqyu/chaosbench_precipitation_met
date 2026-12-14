@@ -17,6 +17,24 @@
 
 切换卡数时保留全局批量和学习率。6 卡使用 18 个小批次，其他卡数使用 16 个。分组方式和浮点计算顺序可能改变，结果不保证逐位相同。
 
+## 单步训练 · FM + Fourier AP
+
+[MeT-768 AP 配置](../configs/met_sevir_768_ap.yaml) 只在第 18 层的最终速度头计算 `train_loss = train_fm_loss + 0.05 * train_ap_loss`。两项共用一次前向。训练窗口仍为 13 帧输入、1 帧目标，`rollout_weight: 0.0`，不启用深监督。`val_loss` 仍为 EMA 单步速度 MSE，`eval_args.rollout: 12` 只用于评估。
+
+按下方运行步骤启动时，将 `MET_CONFIG` 设为 `configs/met_sevir_768_ap.yaml` 或其本地副本。训练和评估目录均以 `met_sevir_768_ap` 命名，与基线和两步实验分开。
+
+## 可选的 Fourier AP 与两步 Rollout 训练
+
+[独立实验配置](../configs/met_sevir_768_ap_rollout.yaml) 使用单独的训练和评估目录。保持 `out_frames: 1`，每次只预测一帧。仅训练集额外读取第二帧真值，当前步长下窗口数不变。
+
+1. 以 13 帧观测为条件，用 +5 分钟真值计算速度 MSE 和 AP。
+2. 用当前网络从独立高斯噪声出发，只根据观测做 `sample_steps` 次 Euler 积分，得到 +5 分钟预报。此段不记录梯度。第 1 步的带噪输入含有真值，不能用于生成回填帧。
+3. 去掉最早的观测，追加生成帧，重新编码这 13 帧。为 +10 分钟真值独立采样噪声和流时间，计算第二次速度 MSE。两次监督更新同一套参数，第二次的梯度不穿过生成过程。
+
+Lightning CSV 记录各项原值。实验初值为 `train_loss = train_fm_loss + 0.05 * train_ap_loss + 0.25 * train_rollout_loss`。`model_args.fourier_ap_weight` 和 `model_args.rollout_weight` 缺省均为零，可分别关闭。`val_loss` 仍为 EMA 单步速度 MSE。比较长时效预报时，另用 `eval.py` 跑 12 帧滚动评估。
+
+使用此实验时，把下方的 `MET_CONFIG` 设为 `configs/met_sevir_768_ap_rollout.yaml` 或其本地副本，核对数据路径与独立输出目录。两步训练对两次监督前向启用激活重计算，仍有额外开销，先执行 `check` 和 `probe`。新配置从新目录开始训练，不能直接恢复基线的 H20 断点。
+
 ## 运行
 
 以下命令在 Linux 单机、仓库根目录执行。使用[数据准备指南](h20_sevir.md)中的依赖版本和验收生成的配置。若已有兼容环境及完整缓存，可以直接激活环境，设置 `MET_CONFIG` 指向按模板填写的本地配置。路径相对 YAML 解析。训练入口固定检查上述模型规模、数据划分和保存策略。

@@ -130,5 +130,11 @@ class SEVIRDataset(Dataset):
         return window[:self.in_frames], window[self.in_frames:]
 
 
+def build_train_dataset(config):
+    # Each velocity prediction is still one frame. Rollout needs one extra label.
+    rollout = float(config["model_args"].get("rollout_weight", 0)) > 0
+    return build_dataset(config["data_args"], "train", latents=True, forecast_frames=2 if rollout else None)
+
+
 def build_dataset(data_args, split, *, latents: bool, forecast_frames=None):
     return SEVIRDataset(data_args, split, latents=latents, forecast_frames=forecast_frames)

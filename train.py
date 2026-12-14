@@ -11,7 +11,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from met_lfm.config import load_config
-from met_lfm.data import build_dataset
+from met_lfm.data import build_dataset, build_train_dataset
 from met_lfm.model import MeTLFM
 
 
@@ -44,7 +44,7 @@ def main():
         "pin_memory": accelerator != "cpu" and torch.cuda.is_available(),
         "persistent_workers": workers > 0,
     }
-    train_set = build_dataset(data_args, "train", latents=True)
+    train_set = build_train_dataset(config)
     val_set = build_dataset(data_args, "val", latents=True)
     if not len(train_set) or not len(val_set):
         raise ValueError("Training requires nonempty SEVIR train and validation latent splits.")

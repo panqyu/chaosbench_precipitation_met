@@ -1,0 +1,60 @@
+# 路径可使用绝对路径，或相对本 YAML 文件的位置。
+model_args:
+  latent_size: 48
+  patch_size: 2
+  dim: 768
+  depth: 18
+  num_heads: 16
+  memory_layers: [6, 12]
+  memory_dim: 512
+  fm_sigma: 0.01
+  sample_steps: 10
+  fourier_ap_weight: 0.05
+  rollout_weight: 0.0
+  learning_rate: 0.0001
+  weight_decay: 0.0001
+  use_ema: true
+  ema_decay: 0.999
+  vae_checkpoint_path: ../.sevir/model/flowcast/ae_early_stopping_model.pt
+
+data_args:
+  zarr_root: ../.sevir/result/sevir-data-zarr
+  latent_store: vil_latent
+  event_timestamps_path: ../assets/sevir/event_timestamps.json
+  vil_missing_path: ../assets/sevir/event_vil_missing.json
+  latent_stats_path: ../assets/sevir/flowcast_latent_stats.json
+  vil_missing_threshold: 0.01
+  event_type: [storm, random]
+  date_train_before: '2019-01-01'
+  date_val_before: '2019-06-01'
+  in_frames: 13
+  out_frames: 1
+  stride:
+    storm: 4
+    random: 12
+
+train_args:
+  seed: 42
+  output_dir: ../.sevir/result/runs/met_sevir_768_ap
+  batch_size: 26  # 每卡单次前向上限，实际批次由 WindowBatches 切分
+  num_workers: 8
+  accelerator: gpu
+  precision: bf16-mixed
+  max_epochs: 300
+  effective_batch: 408
+  patience: 32
+  checkpoint_interval: 2
+  milestones: [100, 200, 300]
+  gradient_clip_val: 1.0
+
+eval_args:
+  output_dir: ../.sevir/result/outputs/met_sevir_768_ap
+  device: auto
+  split: test
+  rollout: 12
+  members: 4
+  steps: 10
+  batch_size: 1
+  num_workers: 0
+  ae_chunk_size: 2
+  seed: 42
