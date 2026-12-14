@@ -16,12 +16,13 @@ from lightning.pytorch.loggers import CSVLogger
 from lightning.pytorch.strategies import DDPStrategy
 from torch.utils.data import BatchSampler, DataLoader, DistributedSampler, Subset
 
-from met_lfm.config import load_config
+from met_lfm.config import load_config, rollout_schedule
 from met_lfm.data import build_dataset, build_train_dataset
 from met_lfm.model import MeTLFM
 
 WORLDS = (2, 4, 6, 8)
 N_TRAIN, N_VAL, PARAMS = 51447, 13710, 133974288
+N_TRAIN_12 = 46411
 BATCH, EFFECTIVE = 26, 408
 
 
@@ -116,12 +117,12 @@ class PlanMeT(MeTLFM):
 
     def training_step(self, batch, batch_idx):
         self._batch_seed(batch_idx, False)
-        loss = self._flow_loss(batch, self.velocity, train_aux=True)
+        loss = self._flow_loss(batch, self.velocity, train_aux=True, batch_idx=batch_idx)
         n = len(batch[0])
         self.tr_stats[0].add_(loss.detach().double(), alpha=n)
         self.tr_stats[1].add_(n)
         # Lightning divides by accumulation and DDP averages across ranks. Correct
-        # for unequal batches, including the final group of 39 training windows.
+        # for unequal batches, including the final partial group.
         update = batch_idx // self.trainer.accumulate_grad_batches
         actual = min(EFFECTIVE, self.n_train - update * EFFECTIVE)
         return loss * (n * shard_count(self.trainer.world_size) / actual)
@@ -332,6 +333,7 @@ def signature_for(cfg, params, ntrain, nval):
     t = cfg["train_args"]
     return dict(schema=1, params=params, train=ntrain, val=nval,
                 model=cfg["model_args"], data=cfg["data_args"],
+                **({"warm_start_checkpoint": t["warm_start_checkpoint"]} if t.get("warm_start_checkpoint") else {}),
                 **{k:t[k] for k in ("seed", "batch_size", "effective_batch", "precision", "gradient_clip_val",
                                     "max_epochs", "patience", "milestones", "checkpoint_interval")})
 
@@ -342,6 +344,11 @@ def production_config(path):
     required = dict(max_epochs=300, patience=32, milestones=[100, 200, 300], batch_size=BATCH,
                     effective_batch=EFFECTIVE, checkpoint_interval=2, precision="bf16-mixed", accelerator="gpu")
     model = cfg["model_args"]
+    steps, _ = rollout_schedule(model)
+    if steps:
+        required.update(max_epochs=20, patience=6, milestones=[5, 10, 15, 20])
+        if steps[-1] != 12 or not t.get("warm_start_checkpoint") or cfg["data_args"]["out_frames"] != 1:
+            raise ValueError("Expected a 12-lead MeT fine-tuning plan with a baseline checkpoint.")
     if (model["dim"] != 768 or model["depth"] != 18 or not model["use_ema"]
             or not all(t[k] == v for k, v in required.items())):
         raise ValueError("Unexpected production training plan")
@@ -351,7 +358,8 @@ def production_config(path):
 def datasets(cfg):
     train = build_train_dataset(cfg)
     val = build_dataset(cfg["data_args"], "val", latents=True)
-    if (len(train), len(val)) != (N_TRAIN, N_VAL):
+    expected = N_TRAIN_12 if train.out_frames == 12 else N_TRAIN
+    if (len(train), len(val)) != (expected, N_VAL):
         raise ValueError("SEVIR split sizes changed")
     return train, val
 
@@ -365,7 +373,8 @@ def preflight(cfg):
         raise ValueError(f"Parameter count {params}")
     if not Path(cfg["model_args"]["vae_checkpoint_path"]).is_file():
         raise FileNotFoundError("Missing FlowCast AE")
-    for ds, frames in ((train, 2 if model.rollout_weight else 1), (val, 1)):
+    train_frames = model.rollout_steps[-1] if model.rollout_steps else (2 if model.rollout_weight else 1)
+    for ds, frames in ((train, train_frames), (val, 1)):
         for i in (0, len(ds)//2, len(ds)-1):
             x, y = (torch.from_numpy(a) for a in ds[i])
             assert x.shape == (13,4,48,48) and y.shape == (frames,4,48,48)
@@ -374,6 +383,8 @@ def preflight(cfg):
     out.parent.mkdir(parents=True, exist_ok=True)
     sig = signature_for(cfg, params, len(train), len(val))
     resume, meta = latest(out, sig)
+    if resume is None and model.rollout_steps and not Path(cfg["train_args"]["warm_start_checkpoint"]).is_file():
+        raise FileNotFoundError(cfg["train_args"]["warm_start_checkpoint"])
     print(json.dumps(dict(params=params, train=len(train), val=len(val),
                      accumulations={w:accumulation(w) for w in WORLDS},
                      steps_per_epoch=math.ceil(len(train)/EFFECTIVE),
@@ -425,6 +436,9 @@ def run(cfg, world, rank, mode, out, pause_epoch=None):
             completed = any(json.loads(row).get("event") == "epoch" for row in log if row.strip())
         if completed:
             raise RuntimeError("Previous completed epochs found without a checkpoint")
+
+    if model.rollout_steps and resume is None and not cpu:
+        model.load_baseline_ema(t["warm_start_checkpoint"], out)
 
     def loader(dataset, training):
         sampler = WindowBatches(dataset, rank, world, t["seed"], training)

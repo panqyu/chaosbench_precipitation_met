@@ -6,14 +6,14 @@ from pathlib import Path
 import torch
 
 from scripts.h20.train768 import (
-    BATCH, EFFECTIVE, N_TRAIN, N_VAL, WORLDS, WindowBatches,
+    BATCH, EFFECTIVE, N_TRAIN, N_TRAIN_12, N_VAL, WORLDS, WindowBatches,
     accumulation, latest, production_config, publish, targets,
 )
 
 
 class TrainingPlanTests(unittest.TestCase):
     def test_complete_updates_across_world_sizes(self):
-        for count in (N_TRAIN, N_VAL):
+        for count in (N_TRAIN, N_TRAIN_12, N_VAL):
             for world in WORLDS:
                 with self.subTest(count=count, world=world):
                     steps = accumulation(world)

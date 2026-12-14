@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 import lightning.pytorch as pl
-from lightning.pytorch.callbacks import ModelCheckpoint
+from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
 from lightning.pytorch.loggers import CSVLogger
 import torch
 from torch.utils.data import DataLoader
@@ -60,6 +60,14 @@ def main():
         mode="min",
         save_last=True,
     )
+    model = MeTLFM(model_args, data_args)
+    model.base_seed = train_args.get("seed", 42)
+    callbacks = [checkpoint]
+    if model.rollout_steps:
+        if not args.resume_from_checkpoint:
+            model.load_baseline_ema(train_args.get("warm_start_checkpoint"), output_dir)
+        if "patience" in train_args:
+            callbacks.append(EarlyStopping(monitor="val_loss", patience=train_args["patience"]))
     trainer = pl.Trainer(
         default_root_dir=output_dir,
         accelerator=accelerator,
@@ -73,10 +81,10 @@ def main():
         enable_progress_bar=sys.stdout.isatty(),
         gradient_clip_val=train_args.get("gradient_clip_val", 1.0),
         logger=CSVLogger(output_dir, name="logs"),
-        callbacks=[checkpoint],
+        callbacks=callbacks,
     )
     trainer.fit(
-        MeTLFM(model_args, data_args), train_loader, val_loader,
+        model, train_loader, val_loader,
         ckpt_path=str(args.resume_from_checkpoint) if args.resume_from_checkpoint else None,
     )
     if checkpoint.last_model_path:

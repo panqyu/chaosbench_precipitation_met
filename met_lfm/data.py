@@ -9,6 +9,8 @@ from warnings import warn
 import numpy as np
 from torch.utils.data import Dataset
 
+from met_lfm.config import rollout_schedule
+
 
 def load_latent_stats(path):
     with Path(path).open(encoding="utf-8") as file:
@@ -131,9 +133,11 @@ class SEVIRDataset(Dataset):
 
 
 def build_train_dataset(config):
-    # Each velocity prediction is still one frame. Rollout needs one extra label.
-    rollout = float(config["model_args"].get("rollout_weight", 0)) > 0
-    return build_dataset(config["data_args"], "train", latents=True, forecast_frames=2 if rollout else None)
+    # A common window keeps all sampled leads available, including the longest.
+    args = config["model_args"]
+    steps, _ = rollout_schedule(args)
+    frames = steps[-1] if steps else (2 if float(args.get("rollout_weight", 0)) > 0 else None)
+    return build_dataset(config["data_args"], "train", latents=True, forecast_frames=frames)
 
 
 def build_dataset(data_args, split, *, latents: bool, forecast_frames=None):

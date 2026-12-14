@@ -17,6 +17,29 @@
 
 切换卡数时保留全局批量和学习率。6 卡使用 18 个小批次，其他卡数使用 16 个。分组方式和浮点计算顺序可能改变，结果不保证逐位相同。
 
+## 随机 Rollout 微调 · 仅监督末步
+
+使用[随机 Rollout 配置](../configs/met_sevir_768_stochastic_rollout.yaml)。每个微批根据种子、轮次和批次编号抽取一次 K，各卡共享 K，生成噪声和流时间仍独立采样。K 包含最后一次受监督的预测，期望为 3 步。Lightning CSV 的 `train_rollout_k` 记录每轮按样本加权的实际均值。
+
+| 预报步 K | 1 | 2 | 3 | 4 | 6 | 9 | 12 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 预报时效（分钟） | 5 | 10 | 15 | 20 | 30 | 45 | 60 |
+| 采样概率 | 40% | 20% | 15% | 10% | 5% | 5% | 5% |
+
+在线网络从高斯噪声出发，逐帧生成前 K−1 帧。每帧执行 10 步 Euler 积分，生成时关闭梯度。每次用预测替换窗口中最早的一帧，始终按时间顺序保留最近 13 帧。K=12 时，最后一次预测的条件是 2 帧观测和 11 帧预报。仅第 K 帧真值参与流匹配，重新采样噪声和流时间，计算一次 V-Pred MSE。K=1 直接执行原单步训练。全程关闭 AP 和深监督。
+
+训练窗口需容纳 13 帧历史和 12 帧未来，`out_frames` 保持 1。训练集共 46,411 个窗口，每轮更新 114 次，尾批 307 个窗口。验证仍在 13,710 个窗口上计算 EMA 单步速度 MSE。比较微调前后的预报时，对两份 checkpoint 分别运行 `eval.py --split val --rollout 12`，保持集合成员数、积分步数和种子相同。
+
+首次启动前核对 `train_args.warm_start_checkpoint`，默认读取 `.sevir/result/runs/met_sevir_768/checkpoints/best.ckpt`。基线 EMA 同时初始化在线网络和 EMA，重新创建优化器并从第 1 轮开始。微调断点写入 `.sevir/result/runs/met_sevir_768_stochastic_rollout/checkpoints/`。学习率为 `1e-5`，最多 20 轮，连续 6 轮验证损失未改善则早停。H20 在第 5、10、15、20 轮额外保存快照。
+
+在已激活环境并分配 GPU 的服务器上，使用下面的配置执行预检和短测。通过后，保持同一个 `MET_CONFIG`，执行 `bash scripts/h20/run768.sh start`。再次启动时，H20 优先恢复微调目录自己的完整断点。
+
+```bash
+export MET_CONFIG=configs/met_sevir_768_stochastic_rollout.yaml
+bash scripts/h20/run768.sh check
+bash scripts/h20/run768.sh probe
+```
+
 ## 单步训练 · FM + Fourier AP
 
 [MeT-768 AP 配置](../configs/met_sevir_768_ap.yaml) 只在第 18 层的最终速度头计算 `train_loss = train_fm_loss + 0.05 * train_ap_loss`。两项共用一次前向。训练窗口仍为 13 帧输入、1 帧目标，`rollout_weight: 0.0`，不启用深监督。`val_loss` 仍为 EMA 单步速度 MSE，`eval_args.rollout: 12` 只用于评估。
@@ -72,9 +95,9 @@ bash scripts/h20/run768.sh pause
 |---|---|
 | `checkpoints/best.ckpt` | 验证损失严格低于历史最低值时更新 |
 | `checkpoints/last.ckpt` | 每 2 轮滚动更新，主动暂停、早停或到达上限时也保存 |
-| `checkpoints/epoch_100.ckpt`、`epoch_200.ckpt`、`epoch_300.ckpt` | 到达对应轮次时独立保留 |
+| `checkpoints/epoch_100.ckpt`、`epoch_200.ckpt`、`epoch_300.ckpt` | 基线训练到达对应轮次时独立保留，随机 Rollout 的里程碑见上文 |
 
-临时断点回读校验通过后再原子替换目标文件。恢复会检查配置、轮次与状态是否匹配，发现损坏会中止。仅使用自己信任的运行目录和断点。训练最多 300 轮，验证损失连续 32 轮未创新低则早停。
+临时断点回读校验通过后再原子替换目标文件。恢复会检查配置、轮次与状态是否匹配，发现损坏会中止。仅使用自己信任的运行目录和断点。基线训练最多 300 轮，验证损失连续 32 轮未创新低则早停。
 
 ## 评估与进度
 
@@ -85,4 +108,4 @@ RUN_DIR=$(python -c 'import os; from met_lfm.config import load_config; print(lo
 python eval.py --config "$MET_CONFIG" --checkpoint "$RUN_DIR/checkpoints/best.ckpt"
 ```
 
-完整测试集上的 CSI、FSS、CRPS 等另行评估。训练快照只反映单步损失和耗时，更新方法见[指标说明](../metrics/README.md)。
+完整测试集上的 CSI、FSS、CRPS 等另行评估。基线训练快照只反映单步损失和耗时，更新方法见[指标说明](../metrics/README.md)。

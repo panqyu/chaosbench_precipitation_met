@@ -2,6 +2,8 @@
 
 import copy
 import math
+import random
+from pathlib import Path
 
 import lightning.pytorch as pl
 import torch
@@ -9,6 +11,7 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
+from met_lfm.config import rollout_schedule
 from met_lfm.looped_dit import LoopedDiTVelocityNet
 
 
@@ -193,6 +196,8 @@ class MeTLFM(pl.LightningModule):
         backbone = model_args.get("backbone", "met")
         self.fourier_ap_weight = float(model_args.get("fourier_ap_weight", 0))
         self.rollout_weight = float(model_args.get("rollout_weight", 0))
+        self.rollout_steps, self.rollout_probs = rollout_schedule(model_args)
+        self.base_seed = 42
         weights = (self.fourier_ap_weight, self.rollout_weight)
         if not all(math.isfinite(w) and w >= 0 for w in weights):
             raise ValueError("Auxiliary loss weights must be finite and nonnegative.")
@@ -248,15 +253,35 @@ class MeTLFM(pl.LightningModule):
             pred = velocity(history, x_s, time)
         return F.mse_loss(pred.float(), v_target), noise, pred
 
+    def _sample_rollout(self, batch_idx):
+        # All ranks share the lead for this microbatch. Keep the per-rank FM RNG independent.
+        rng = random.Random(f"{self.base_seed}:{self.current_epoch}:{batch_idx}")
+        return rng.choices(self.rollout_steps, weights=self.rollout_probs)[0]
+
+    def _pushforward_loss(self, history, future, batch_idx):
+        k = self._sample_rollout(batch_idx)
+        if k > 1:
+            generated = self.forecast_latents(history, n_frames=k - 1, use_ema=False)
+            history = torch.cat((history, generated), dim=1)[:, -self.in_frames:]
+            # Autocast may reuse detached no-grad weights in the supervised forward.
+            torch.clear_autocast_cache()
+        loss, _, _ = self._flow_step(history, future[:, k - 1], self.velocity)
+        self._log_train_terms({"train_rollout_k": loss.new_tensor(k), "train_fm_loss": loss.detach()},
+                              len(history))
+        return loss
+
     def _flow_loss(
         self, batch: tuple[torch.Tensor, torch.Tensor], velocity: nn.Module, *,
-        supervise_exits=False, train_aux=False,
+        supervise_exits=False, train_aux=False, batch_idx=0,
     ) -> torch.Tensor:
         history, future = batch
         rollout = train_aux and self.rollout_weight > 0
-        frames = 2 if rollout else 1
+        stochastic = train_aux and self.rollout_steps
+        frames = self.rollout_steps[-1] if stochastic else (2 if rollout else 1)
         if future.ndim != 5 or future.shape[1:] != (frames, 4, self.latent_size, self.latent_size):
             raise ValueError(f"Expected normalized target latents [B, {frames}, 4, H, W].")
+        if stochastic:
+            return self._pushforward_loss(history, future, batch_idx)
         loss, noise, pred = self._flow_step(
             history, future[:, 0], velocity, supervise_exits=supervise_exits, recompute=rollout
         )
@@ -283,7 +308,8 @@ class MeTLFM(pl.LightningModule):
         self.log_dict(terms, on_step=False, on_epoch=True, sync_dist=True, batch_size=batch_size)
 
     def training_step(self, batch: tuple[torch.Tensor, torch.Tensor], batch_idx: int) -> torch.Tensor:
-        loss = self._flow_loss(batch, self.velocity, supervise_exits=self.deep_supervision, train_aux=True)
+        loss = self._flow_loss(batch, self.velocity, supervise_exits=self.deep_supervision,
+                               train_aux=True, batch_idx=batch_idx)
         self.log("train_loss", loss, on_step=True, on_epoch=True, sync_dist=True)
         return loss
 
@@ -291,6 +317,28 @@ class MeTLFM(pl.LightningModule):
         loss = self._flow_loss(batch, self.ema if self.ema is not None else self.velocity)
         self.log("val_loss", loss, on_step=False, on_epoch=True, sync_dist=True)
         return loss
+
+    def on_load_checkpoint(self, checkpoint):
+        if self.rollout_steps:
+            saved = checkpoint["hyper_parameters"]["model_args"]
+            if rollout_schedule(saved) != (self.rollout_steps, self.rollout_probs):
+                raise ValueError("Resume requires the same rollout experiment. Initialize from a baseline with warm_start_checkpoint.")
+
+    def load_baseline_ema(self, path, output_dir):
+        """Initialize both networks from a single-step MeT checkpoint, leaving optimizer and epoch fresh."""
+        if not path or Path(path).resolve().parent == (Path(output_dir) / "checkpoints").resolve():
+            raise ValueError("Provide warm_start_checkpoint from a separate baseline run.")
+        source = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+        args = source["hyper_parameters"]["model_args"]
+        if (args.get("backbone", "met") != "met" or args.get("rollout_mode") or args.get("rollout_weight")
+                or args.get("fourier_ap_weight") or args.get("num_heads", 6) != self.velocity.blocks[0].num_heads):
+            raise ValueError("Expected a matching single-step MeT baseline checkpoint.")
+        ema = {key[4:]: value for key, value in source["state_dict"].items() if key.startswith("ema.")}
+        if self.ema is None or not ema or not all(torch.isfinite(v).all() for v in ema.values()):
+            raise ValueError("Warm start requires a finite baseline EMA and use_ema=True.")
+        self.velocity.load_state_dict(ema, strict=True)
+        self.ema.load_state_dict(ema, strict=True)
+        print(f"MeT warm start from baseline EMA: {path}", flush=True)
 
     def configure_optimizers(self) -> torch.optim.Optimizer:
         return torch.optim.AdamW(
