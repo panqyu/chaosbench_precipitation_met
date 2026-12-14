@@ -46,11 +46,11 @@ train_args:
   num_workers: 8
   accelerator: gpu
   precision: bf16-mixed
-  max_epochs: 20
+  max_epochs: 50
   effective_batch: 408
-  patience: 6
+  patience: 50  # 保留单步验证和最佳权重，避免验证波动缩短 50 轮微调
   checkpoint_interval: 2
-  milestones: [5, 10, 15, 20]
+  milestones: [5, 10, 15, 20, 25, 30, 35, 40, 45, 50]
   gradient_clip_val: 1.0
 
 eval_args:

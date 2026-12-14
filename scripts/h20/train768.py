@@ -346,7 +346,7 @@ def production_config(path):
     model = cfg["model_args"]
     steps, _ = rollout_schedule(model)
     if steps:
-        required.update(max_epochs=20, patience=6, milestones=[5, 10, 15, 20])
+        required.update(max_epochs=50, patience=50, milestones=list(range(5, 51, 5)))
         if steps[-1] != 12 or not t.get("warm_start_checkpoint") or cfg["data_args"]["out_frames"] != 1:
             raise ValueError("Expected a 12-lead MeT fine-tuning plan with a baseline checkpoint.")
     if (model["dim"] != 768 or model["depth"] != 18 or not model["use_ema"]

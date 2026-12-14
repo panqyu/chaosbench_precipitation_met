@@ -10,7 +10,7 @@ import torch
 from met_lfm.config import rollout_schedule
 from met_lfm.data import build_train_dataset
 from met_lfm.model import MeTLFM
-from scripts.h20.train768 import PlanMeT, production_config
+from scripts.h20.train768 import PlanMeT, production_config, targets
 
 
 CONFIG = Path(__file__).resolve().parents[1] / "configs/met_sevir_768_stochastic_rollout.yaml"
@@ -25,11 +25,19 @@ class PushforwardTests(unittest.TestCase):
         self.history = torch.randn(1, 13, 4, 4, 4)
         self.future = torch.randn(1, 12, 4, 4, 4)
 
+    def test_fifty_epoch_plan(self):
+        plan = self.cfg["train_args"]
+        self.assertEqual(plan["max_epochs"], 50)
+        self.assertGreaterEqual(plan["patience"], plan["max_epochs"])
+        self.assertEqual(plan["milestones"], list(range(5, 51, 5)))
+        for epoch in plan["milestones"]:
+            self.assertIn(f"epoch_{epoch:03d}.ckpt", targets(epoch, False, epoch == 50, plan))
+
     def test_schedule_and_window(self):
         steps, probs = rollout_schedule(self.args)
         self.assertEqual(steps, (1, 2, 3, 4, 6, 9, 12))
         self.assertAlmostEqual(sum(k * p for k, p in zip(steps, probs)), 3)
-        self.assertEqual(probs[-1], 0.05)
+        self.assertEqual(probs, (0.40, 0.20, 0.15, 0.10, 0.05, 0.05, 0.05))
         with patch("met_lfm.data.build_dataset") as build:
             build_train_dataset(self.cfg)
             self.assertEqual(build.call_args.kwargs["forecast_frames"], 12)

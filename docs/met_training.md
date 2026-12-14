@@ -28,9 +28,9 @@
 
 在线网络从高斯噪声出发，逐帧生成前 K−1 帧。每帧执行 10 步 Euler 积分，生成时关闭梯度。每次用预测替换窗口中最早的一帧，始终按时间顺序保留最近 13 帧。K=12 时，最后一次预测的条件是 2 帧观测和 11 帧预报。仅第 K 帧真值参与流匹配，重新采样噪声和流时间，计算一次 V-Pred MSE。K=1 直接执行原单步训练。全程关闭 AP 和深监督。
 
-训练窗口需容纳 13 帧历史和 12 帧未来，`out_frames` 保持 1。训练集共 46,411 个窗口，每轮更新 114 次，尾批 307 个窗口。验证仍在 13,710 个窗口上计算 EMA 单步速度 MSE。比较微调前后的预报时，对两份 checkpoint 分别运行 `eval.py --split val --rollout 12`，保持集合成员数、积分步数和种子相同。
+训练窗口需容纳 13 帧历史和 12 帧未来，`out_frames` 保持 1。训练集共 46,411 个窗口，每轮更新 114 次，尾批 307 个窗口。验证仍在 13,710 个窗口上计算 EMA 单步速度 MSE。训练期间不启动额外的多步评估。完成 50 轮后，再对基线、已保存的各轮快照和 `best.ckpt` 统一运行 `eval.py --split val --rollout 12`，保持验证窗口、集合成员数、积分步数和种子相同。
 
-首次启动前核对 `train_args.warm_start_checkpoint`，默认读取 `.sevir/result/runs/met_sevir_768/checkpoints/best.ckpt`。基线 EMA 同时初始化在线网络和 EMA，重新创建优化器并从第 1 轮开始。微调断点写入 `.sevir/result/runs/met_sevir_768_stochastic_rollout/checkpoints/`。学习率为 `1e-5`，最多 20 轮，连续 6 轮验证损失未改善则早停。H20 在第 5、10、15、20 轮额外保存快照。
+首次启动前核对 `train_args.warm_start_checkpoint`，默认读取 `.sevir/result/runs/met_sevir_768/checkpoints/best.ckpt`。基线 EMA 同时初始化在线网络和 EMA，重新创建优化器并从第 1 轮开始。微调断点写入 `.sevir/result/runs/met_sevir_768_stochastic_rollout/checkpoints/`。学习率为 `1e-5`，固定微调 50 轮，H20 共更新 5,700 次。`patience: 50` 保留最佳权重记录，正常训练不会因单步验证损失停滞而提前结束。H20 每 5 轮额外保存一份快照，从 `epoch_005.ckpt` 到 `epoch_050.ckpt`。
 
 在已激活环境并分配 GPU 的服务器上，使用下面的配置执行预检和短测。通过后，保持同一个 `MET_CONFIG`，执行 `bash scripts/h20/run768.sh start`。再次启动时，H20 优先恢复微调目录自己的完整断点。
 
