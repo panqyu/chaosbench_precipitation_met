@@ -43,6 +43,8 @@ class ValidationEvalTest(unittest.TestCase):
     def run_cli(self, args):
         # Real model rollouts and streaming metrics, tiny synthetic pixel dataset and AE.
         dataset = TensorDataset(torch.zeros(4, 3, 1, 16, 16), torch.zeros(4, 2, 1, 16, 16))
+        dataset.windows = [("storm", "A", 0, 0), ("storm", "A", 0, 4),
+                           ("random", "A", 0, 0), ("storm", "B", 1, 0)]
         noises = []
         randn = torch.randn
 
@@ -102,6 +104,19 @@ class ValidationEvalTest(unittest.TestCase):
             result = self.read("metrics.json")
             self.assertEqual((result["split"], result["num_samples"]), (split, 1))
             self.assertFalse((self.root / "comparison.json").exists())
+
+    def test_event_limit_before_sample_limit(self):
+        path = Path(self.met[0])
+        cfg = load_config(path)
+        for limit, flags, expected in [(2, [], 3), (1, ["--limit-samples", "4"], 2),
+                                       (2, ["--limit-samples", "1"], 1), (5, [], 4), (None, [], 4)]:
+            with self.subTest(limit=limit, flags=flags):
+                cfg["eval_args"]["limit_events"] = limit
+                path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+                self.run_cli(self.common + flags)
+                result = self.read("metrics.json")
+                self.assertEqual(result["limit_events"], limit)
+                self.assertEqual((result["num_samples"], result["num_available"]), (expected, 4))
 
     def test_reject_incompatible_attention_settings(self):
         for name, value in [("num_heads", 2), ("use_xsa", False)]:

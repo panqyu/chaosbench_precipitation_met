@@ -67,7 +67,7 @@ python eval.py --split val \
   --rollout 12 --members 4 --steps 10 --seed 42
 ```
 
-- 首次可加 `--limit-samples 2` 检查流程。它按时间顺序取前两个窗口，可能来自同一事件。正式比较时去掉该参数。默认验证期为 2019 年 1 月 1 日至 5 月 31 日。按完整原始数据、1% 缺失率上限和默认步长，本机验证集有 3,070 个事件、10,910 个窗口。
+- 首次可加 `--limit-samples 2` 检查流程。它按时间顺序取前两个窗口，可能来自同一事件。正式比较时去掉该参数。双模型共用第一份 YAML 的 `eval_args.limit_events`，示例中的 `met_sevir.yaml` 只取前 200 个验证事件。评估完整验证集时将其设为 `null`。默认验证期为 2019 年 1 月 1 日至 5 月 31 日。按完整原始数据、1% 缺失率上限和默认步长，本机验证集有 3,070 个事件、10,910 个窗口。
 - 两份配置应指向相同的 VIL 数据、事件信息、FlowCast AE 和归一化统计量，并使用相同的 EMA 设置。程序每批只编码一次历史，两模型按相同的种子生成配对噪声，各自滚动预测。采样参数、批量和设备以命令行及第一份 YAML 为准。`--loops` 仅改变 Looped-DiT 的循环次数。
 - 服务器上的 MeT-768 可用其训练 YAML 和 `checkpoints/best.ckpt`。251M Looped-DiT 用正式训练时保存的 `formal_4gpu.local.yaml` 和 `checkpoints/` 中按验证损失选出的文件。两边尽量使用相同选点规则。`last.ckpt` 表示最近保存的一轮。
 - 默认双模型使用验证集，输出到 MeT 评估目录同级的 `compare_val/<时间戳>/`。显式指定 `--output-dir` 时直接写入该目录。报告给出总体 CSI-M、16×16 池化 CSI-M、POD、FAR、HSS、FSS、MSE、CRPS，以及各阈值 CSI 和 5–60 分钟的逐时效表现。
@@ -143,6 +143,8 @@ python train.py --config configs/met_sevir.yaml
 ```powershell
 python eval.py --config configs/met_sevir.yaml --checkpoint runs/met_sevir/checkpoints/last.ckpt
 ```
+
+`configs/met_sevir.yaml` 默认按时间取测试集前 200 个事件的全部窗口，与 FlowCast 默认评估对齐（当前数据共 804 个窗口）。将 `eval_args.limit_events` 设为 `null` 或省略该项可评估整个划分。`--limit-samples` 在事件筛选后进一步限制窗口数。
 
 默认每个样本生成 4 个独立成员。每个成员逐帧滚动 12 步，每帧使用 10 个 Euler 步。结果写入 `outputs/met_sevir/metrics.json`，包含逐时效 CSI、16 池化 CSI、POD、FAR、HSS、FSS、MSE 和高斯 CRPS。用于跨运行比较时固定数据窗口、Euler 步数、成员数和随机种子。
 

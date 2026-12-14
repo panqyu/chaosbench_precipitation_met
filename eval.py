@@ -121,6 +121,9 @@ def main():
 
     model_args, data_args, eval_args = config["model_args"], config["data_args"], config["eval_args"]
     split = args.split or ("val" if comparing else eval_args.get("split", "test"))
+    limit_events = eval_args.get("limit_events")
+    if limit_events is not None and (type(limit_events) is not int or limit_events < 1):
+        raise ValueError("eval_args.limit_events must be a positive integer or null.")
     rollout = args.rollout or eval_args.get("rollout", 12)
     members = args.members or eval_args.get("members", 4)
     steps = args.steps or eval_args.get("steps") or model_args.get("sample_steps", 10)
@@ -140,8 +143,19 @@ def main():
 
     dataset = build_dataset(data_args, split, latents=False, forecast_frames=rollout)
     available = len(dataset)
+    count = available
+    if limit_events is not None:
+        # Windows are grouped by event in chronological order, with different strides per type.
+        seen = set()
+        for i, (event_type, event_id, _, _) in enumerate(dataset.windows):
+            seen.add((event_type, event_id))
+            if len(seen) > limit_events:
+                count = i
+                break
     if args.limit_samples is not None:
-        dataset = Subset(dataset, range(min(available, args.limit_samples)))
+        count = min(count, args.limit_samples)
+    if count < available:
+        dataset = Subset(dataset, range(count))
     if not len(dataset):
         raise ValueError(f"No SEVIR {split} windows support the requested {rollout}-frame forecast.")
     loader = DataLoader(
@@ -190,7 +204,7 @@ def main():
         thresholds=list(THRESHOLDS), pool_size=16, fss_scales=list(FSS_SCALES),
         crps_method="gaussian", lead_minutes=[5 * lead for lead in range(1, rollout + 1)],
         num_samples=len(dataset), num_available=available, rollout=rollout, split=split, members=members, steps=steps,
-        seed=seed, batch_size=batch_size, in_frames=data_args.get("in_frames", 13),
+        limit_events=limit_events, seed=seed, batch_size=batch_size, in_frames=data_args.get("in_frames", 13),
     )
     if comparing:
         met, looped = [run.save(output_dir / run.backbone, protocol) for run in runs]

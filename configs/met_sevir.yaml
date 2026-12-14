@@ -46,6 +46,7 @@ eval_args:
   output_dir: ../outputs/met_sevir
   device: auto
   split: test
+  limit_events: 200  # 按时间取前 200 个事件，设为 null 评估全部事件
   rollout: 12
   members: 4
   steps: 10
