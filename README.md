@@ -1,12 +1,12 @@
 # MeT-768 Fourier AP 微调进度
 
-**验证中　·　第 9 / 50 轮**　　4 卡　　12-15 13:49 北京时间
+**训练中　·　第 10 / 50 轮**　　4 卡　　12-15 13:51 北京时间
 
-- 本轮完成 **127 / 127** 步，累计 **1,143 / 6,350** 步，最近 3 轮平均每轮 13 分 18 秒
-- 第 8 轮训练损失 **0.333365**，验证损失 **0.263352**
-- 最低验证损失 **0.263352**（第 8 轮），早停计数 0 / 50
+- 本轮完成 **3 / 127** 步，累计 **1,146 / 6,350** 步，最近 3 轮平均每轮 13 分 17 秒
+- 第 9 轮训练损失 **0.332539**，验证损失 **0.263341**
+- 最低验证损失 **0.263341**（第 9 轮），早停计数 0 / 50
 
-![前 8 轮训练与验证损失，最低验证损失出现在第 8 轮](loss_curves.png)
+![前 9 轮训练与验证损失，最低验证损失出现在第 9 轮](loss_curves.png)
 
 [逐轮指标 CSV](metrics.csv)　·　[基础代码](https://github.com/panqyu/chaosbench_precipitation_met/tree/fb56cca8ab2205086b0032100295a8dad674d46b)　·　[原始 MeT 训练](https://github.com/panqyu/chaosbench_precipitation_met/tree/met-progress#readme)　·　[随机滚动微调](https://github.com/panqyu/chaosbench_precipitation_met/tree/met-rollout-progress#readme)
 
