@@ -402,8 +402,10 @@ def run(cfg, world, rank, mode, out, pause_epoch=None):
     if cpu:
         if os.environ.get("CUDA_VISIBLE_DEVICES") != "" or torch.cuda.is_available():
             raise RuntimeError("CPU tests require hidden GPUs")
+        # Keep the original token grid for window tests. The global CPU smoke uses only 3x3.
+        patch_size = cfg["model_args"]["patch_size"] if cfg["model_args"].get("window_size") else 16
         cfg["model_args"].update(dim=16, num_heads=2, depth=2, memory_layers=[1],
-                                 patch_size=16, memory_dim=8)
+                                 patch_size=patch_size, memory_dim=8)
         t.update(precision="32-true", num_workers=0, accelerator="cpu", milestones=[2,4,6])
     else:
         if torch.cuda.device_count() != world:

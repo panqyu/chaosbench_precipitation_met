@@ -56,6 +56,8 @@ class ForecastRun:
         saved = (checkpoint.get("hyper_parameters") or {}).get("model_args", {})
         # These options can change the prediction without changing state dict shapes.
         defaults = {"num_heads": 6}
+        if self.backbone == "met":
+            defaults.update(window_size=0, shift_size=0)
         if self.backbone == "looped_dit":
             defaults["use_xsa"] = True
         for key, default in defaults.items():

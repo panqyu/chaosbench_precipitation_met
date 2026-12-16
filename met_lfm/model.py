@@ -26,10 +26,27 @@ def fourier_ap_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
 class SpatialBlock(nn.Module):
     """Pre-normalized ViT block with attention confined to one frame."""
 
-    def __init__(self, dim: int, num_heads: int):
+    def __init__(self, dim: int, num_heads: int, grid: int = 0, window_size: int = 0, shift_size: int = 0):
         super().__init__()
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
+        self.window_size = window_size
+        self.shift_size = shift_size
+        if window_size:
+            # Clip shifted windows at the frame edges instead of wrapping and masking.
+            # Group equal lengths so each SDPA call sees only real tokens, without padding.
+            positions = torch.arange(grid**2).reshape(grid, grid)
+            starts = range(shift_size - window_size if shift_size else 0, grid, window_size)
+            groups = {}
+            for y in starts:
+                for x in starts:
+                    ids = positions[max(y, 0):y + window_size, max(x, 0):x + window_size].flatten()
+                    groups.setdefault(ids.numel(), []).append(ids)
+            self.lengths = tuple(groups)
+            self.splits = tuple(length * len(group) for length, group in groups.items())
+            order = torch.cat([ids for group in groups.values() for ids in group])
+            self.register_buffer("order", order, persistent=False)
+            self.register_buffer("restore", order.argsort(), persistent=False)
         self.attention_norm = nn.LayerNorm(dim)
         self.qkv = nn.Linear(dim, 3 * dim)
         self.attention_out = nn.Linear(dim, dim)
@@ -40,14 +57,25 @@ class SpatialBlock(nn.Module):
             nn.Linear(4 * dim, dim),
         )
 
-    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
-        batch, length, dim = tokens.shape
-        qkv = self.qkv(self.attention_norm(tokens))
-        q, k, v = qkv.reshape(
-            batch, length, 3, self.num_heads, self.head_dim
+    def _attend(self, tokens: torch.Tensor, length: int) -> torch.Tensor:
+        q, k, v = self.qkv(tokens).reshape(
+            -1, length, 3, self.num_heads, self.head_dim
         ).permute(2, 0, 3, 1, 4).unbind()
         spatial = F.scaled_dot_product_attention(q, k, v)
-        tokens = tokens + self.attention_out(spatial.transpose(1, 2).reshape(batch, length, dim))
+        return spatial.transpose(1, 2).reshape_as(tokens)
+
+    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+        norm = self.attention_norm(tokens)
+        if self.window_size:
+            windows = [
+                self._attend(norm.index_select(1, ids), length)
+                for ids, length in zip(self.order.split(self.splits), self.lengths)
+            ]
+            # TokenMemory must always see the original row-major patch positions.
+            spatial = torch.cat(windows, dim=1).index_select(1, self.restore)
+        else:
+            spatial = self._attend(norm, tokens.shape[1])
+        tokens = tokens + self.attention_out(spatial)
         return tokens + self.mlp(tokens)
 
 
@@ -87,6 +115,8 @@ class MeTVelocityNet(nn.Module):
         num_heads: int,
         memory_layers: tuple[int, ...],
         memory_dim: int,
+        window_size: int = 0,
+        shift_size: int = 0,
     ):
         super().__init__()
         if min(in_frames, latent_size, patch_size, dim, depth, num_heads, memory_dim) < 1:
@@ -104,6 +134,10 @@ class MeTVelocityNet(nn.Module):
         self.latent_size = latent_size
         self.patch_size = patch_size
         self.patch_grid = latent_size // patch_size
+        if type(window_size) is not int or window_size < 0 or (window_size and self.patch_grid % window_size):
+            raise ValueError("window_size must be zero or a positive divisor of the patch grid.")
+        if type(shift_size) is not int or shift_size < 0 or (shift_size and shift_size >= window_size):
+            raise ValueError("shift_size must be zero for global attention or in [0, window_size).")
         self.dim = dim
         self.memory_layers = memory_layers
 
@@ -118,7 +152,10 @@ class MeTVelocityNet(nn.Module):
         frequencies = torch.exp(-math.log(10000) * torch.arange(half) / half)
         self.register_buffer("flow_frequencies", frequencies, persistent=False)
         self.flow_embed = nn.Sequential(nn.Linear(2 * half, dim), nn.SiLU(), nn.Linear(dim, dim))
-        self.blocks = nn.ModuleList(SpatialBlock(dim, num_heads) for _ in range(depth))
+        self.blocks = nn.ModuleList(
+            SpatialBlock(dim, num_heads, self.patch_grid, window_size, shift_size if i % 2 else 0)
+            for i in range(depth)
+        )
         self.memory = nn.ModuleDict({str(layer): TokenMemory(dim, memory_dim) for layer in memory_layers})
         self.velocity_head = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, 4 * patch_size**2))
 
@@ -217,6 +254,8 @@ class MeTLFM(pl.LightningModule):
                 depth=int(model_args.get("depth", 6)),
                 memory_layers=tuple(model_args.get("memory_layers", [2, 4])),
                 memory_dim=int(model_args.get("memory_dim", 96)),
+                window_size=model_args.get("window_size", 0),
+                shift_size=model_args.get("shift_size", 0),
             )
         elif backbone == "looped_dit":
             self.velocity = LoopedDiTVelocityNet(
@@ -319,8 +358,11 @@ class MeTLFM(pl.LightningModule):
         return loss
 
     def on_load_checkpoint(self, checkpoint):
+        saved = (checkpoint.get("hyper_parameters") or {}).get("model_args", {})
+        for key in ("window_size", "shift_size"):
+            if saved.get(key, 0) != self.hparams.model_args.get(key, 0):
+                raise ValueError(f"Resume requires the same {key} as the training checkpoint.")
         if self.rollout_steps:
-            saved = checkpoint["hyper_parameters"]["model_args"]
             if rollout_schedule(saved) != (self.rollout_steps, self.rollout_probs):
                 raise ValueError("Resume requires the same rollout experiment. Initialize from a baseline with warm_start_checkpoint.")
 
