@@ -1,11 +1,12 @@
 # Pure Swin-MeT-768 训练进度
 
-**验证中　·　第 1 / 300 轮**　　4 卡　　12-16 11:45 北京时间
+**训练中　·　第 2 / 300 轮**　　4 卡　　12-16 11:46 北京时间
 
-- 本轮完成 **127 / 127** 步，累计 **127 / 38,100** 步
-- 首轮验证完成后显示训练损失和验证损失。
+- 本轮完成 **10 / 127** 步，累计 **137 / 38,100** 步，最近 1 轮平均每轮 13 分 19 秒
+- 第 1 轮训练损失 **0.730955**，验证损失 **1.392163**
+- 最低验证损失 **1.392163**（第 1 轮），早停计数 0 / 32
 
-![第 1 轮已完成 127 步](loss_curves.png)
+![前 1 轮训练与验证损失，最低验证损失出现在第 1 轮](loss_curves.png)
 
 [逐轮指标 CSV](metrics.csv)　·　[基础代码](https://github.com/panqyu/chaosbench_precipitation_met/tree/d0595a7c79ca31513a12c95200e16d143a38dcb7)　·　[原始 MeT 训练](https://github.com/panqyu/chaosbench_precipitation_met/tree/met-progress#readme)
 
