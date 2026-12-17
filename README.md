@@ -1,14 +1,14 @@
 # Pure Swin-MeT-768 正则化续训
 
-**验证中　·　第 96 / 300 轮**　　4 卡　　12-17 16:26 北京时间
+**训练中　·　第 97 / 300 轮**　　4 卡　　12-17 16:28 北京时间
 
-- 本轮完成 **127 / 127** 步，累计 **12,192 / 38,100** 步，最近 3 轮平均每轮 13 分 29 秒
-- 第 95 轮训练损失 **0.280653**，验证损失 **0.282096**
-- 最低验证损失 **0.274728**（第 85 轮），早停计数 10 / 32
+- 本轮完成 **10 / 127** 步，累计 **12,202 / 38,100** 步，最近 3 轮平均每轮 13 分 30 秒
+- 第 96 轮训练损失 **0.280644**，验证损失 **0.280998**
+- 最低验证损失 **0.274728**（第 85 轮），早停计数 11 / 32
 
 第 1–85 轮沿用原实验。第 86 轮起从原最佳权重和优化器状态续训，权重衰减调至 0.01，DropPath 从首层的 0 递增至末层的 0.2。
 
-![前 95 轮训练与验证损失，最低验证损失出现在第 85 轮](loss_curves.png)
+![前 96 轮训练与验证损失，最低验证损失出现在第 85 轮](loss_curves.png)
 
 [逐轮指标 CSV](metrics.csv)　·　[原实验第 1–101 轮快照](https://github.com/panqyu/chaosbench_precipitation_met/tree/5dd2cb8031e346bff6b7d2e612e958f61057022a#readme)　·　[基础代码](https://github.com/panqyu/chaosbench_precipitation_met/tree/d0595a7c79ca31513a12c95200e16d143a38dcb7)　·　[原始 MeT 训练](https://github.com/panqyu/chaosbench_precipitation_met/tree/met-progress#readme)
 
