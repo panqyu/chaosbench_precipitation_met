@@ -42,7 +42,9 @@ class SwinResumeTest(unittest.TestCase):
             m["weight_decay"] = 1e-4
             baseline = fit(old, 1)
             self.assertEqual(baseline["optimizer_states"][0]["param_groups"][0]["weight_decay"], 1e-4)
-            src = old / "checkpoints/last.ckpt"
+            src = old / "checkpoints/best.ckpt"
+            broken = old / "checkpoints/last.ckpt"
+            broken.write_bytes(b"corrupt")
             # Simulate a run already stopped for lack of improvement.
             early = next(v for k, v in baseline["callbacks"].items() if k.startswith("EarlyStopping"))
             early["wait_count"] = 32
@@ -57,6 +59,8 @@ class SwinResumeTest(unittest.TestCase):
             self.assertEqual(ck["optimizer_states"][0]["param_groups"][0]["weight_decay"], 0.01)
             self.assertEqual(ck["hyper_parameters"]["model_args"]["drop_path_rate"], 0.2)
             sig = ck["h20"]["signature"]
+            with self.assertRaisesRegex(ValueError, "best.ckpt"):
+                latest(Path(tmp) / "bad", dict(sig, swin_resume_checkpoint=str(broken)))
             with self.assertRaisesRegex(RuntimeError, "signature"):
                 latest(Path(tmp) / "bad", dict(sig, seed=43))
             self.assertEqual(fit(new, 3)["global_step"], 3)

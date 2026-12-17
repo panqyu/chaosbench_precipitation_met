@@ -218,6 +218,8 @@ def latest(out, signature):
             options.append((meta["epoch"], path, meta))
     if not options and signature.get("swin_resume_checkpoint"):
         path = Path(signature["swin_resume_checkpoint"])
+        if path.name != "best.ckpt":
+            raise ValueError("The initial Swin continuation must use the original best.ckpt")
         if path.parent.resolve() == root.resolve():
             raise ValueError("Use a separate output directory for the Swin continuation")
         if (out / "events.jsonl").exists():
