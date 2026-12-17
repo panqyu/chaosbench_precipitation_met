@@ -26,8 +26,10 @@ def fourier_ap_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
 class SpatialBlock(nn.Module):
     """Pre-normalized ViT block with attention confined to one frame."""
 
-    def __init__(self, dim: int, num_heads: int, grid: int = 0, window_size: int = 0, shift_size: int = 0):
+    def __init__(self, dim: int, num_heads: int, grid: int = 0, window_size: int = 0,
+                 shift_size: int = 0, drop_path: float = 0.0):
         super().__init__()
+        self.drop_path = drop_path
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
         self.window_size = window_size
@@ -64,7 +66,15 @@ class SpatialBlock(nn.Module):
         spatial = F.scaled_dot_product_attention(q, k, v)
         return spatial.transpose(1, 2).reshape_as(tokens)
 
-    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+    def _drop_path(self, branch: torch.Tensor, frames: int) -> torch.Tensor:
+        if not self.training or not self.drop_path:
+            return branch
+        # Flattened [B*T, N, C]. Share one draw across a sample's frames and patches.
+        keep = 1.0 - self.drop_path
+        mask = branch.new_empty((branch.shape[0] // frames, 1, 1, 1)).bernoulli_(keep)
+        return (branch.unflatten(0, (-1, frames)) * mask.div_(keep)).flatten(0, 1)
+
+    def forward(self, tokens: torch.Tensor, frames: int = 1) -> torch.Tensor:
         norm = self.attention_norm(tokens)
         if self.window_size:
             windows = [
@@ -75,8 +85,8 @@ class SpatialBlock(nn.Module):
             spatial = torch.cat(windows, dim=1).index_select(1, self.restore)
         else:
             spatial = self._attend(norm, tokens.shape[1])
-        tokens = tokens + self.attention_out(spatial)
-        return tokens + self.mlp(tokens)
+        tokens = tokens + self._drop_path(self.attention_out(spatial), frames)
+        return tokens + self._drop_path(self.mlp(tokens), frames)
 
 
 class TokenMemory(nn.Module):
@@ -117,8 +127,11 @@ class MeTVelocityNet(nn.Module):
         memory_dim: int,
         window_size: int = 0,
         shift_size: int = 0,
+        drop_path_rate: float = 0.0,
     ):
         super().__init__()
+        if not 0 <= drop_path_rate < 1:
+            raise ValueError("drop_path_rate must be in [0, 1).")
         if min(in_frames, latent_size, patch_size, dim, depth, num_heads, memory_dim) < 1:
             raise ValueError("Frame count and MeT dimensions must be positive.")
         if latent_size % patch_size or dim % num_heads:
@@ -153,7 +166,8 @@ class MeTVelocityNet(nn.Module):
         self.register_buffer("flow_frequencies", frequencies, persistent=False)
         self.flow_embed = nn.Sequential(nn.Linear(2 * half, dim), nn.SiLU(), nn.Linear(dim, dim))
         self.blocks = nn.ModuleList(
-            SpatialBlock(dim, num_heads, self.patch_grid, window_size, shift_size if i % 2 else 0)
+            SpatialBlock(dim, num_heads, self.patch_grid, window_size, shift_size if i % 2 else 0,
+                         drop_path=drop_path_rate * (i / max(1, depth - 1)))
             for i in range(depth)
         )
         self.memory = nn.ModuleDict({str(layer): TokenMemory(dim, memory_dim) for layer in memory_layers})
@@ -174,7 +188,7 @@ class MeTVelocityNet(nn.Module):
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
         states = []
         for layer, spatial in enumerate(self.blocks, start=1):
-            tokens = spatial(tokens.flatten(0, 1)).reshape_as(tokens)
+            tokens = spatial(tokens.flatten(0, 1), frames=tokens.shape[1]).reshape_as(tokens)
             key = str(layer)
             if key in self.memory:
                 state = None if prefix is None else prefix[len(states)]
@@ -256,6 +270,7 @@ class MeTLFM(pl.LightningModule):
                 memory_dim=int(model_args.get("memory_dim", 96)),
                 window_size=model_args.get("window_size", 0),
                 shift_size=model_args.get("shift_size", 0),
+                drop_path_rate=float(model_args.get("drop_path_rate", 0.0)),
             )
         elif backbone == "looped_dit":
             self.velocity = LoopedDiTVelocityNet(

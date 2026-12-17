@@ -17,11 +17,33 @@ class SwinMeTTest(unittest.TestCase):
         with torch.device("meta"):
             model = PlanMeT(cfg["model_args"], cfg["data_args"])
         self.assertEqual(sum(p.numel() for p in model.parameters() if p.requires_grad), PARAMS)
+        self.assertEqual(model.weight_decay, 0.01)
         for net in (model.velocity, model.ema):
             self.assertEqual(net.patch_grid, 24)
             self.assertEqual(net.memory_layers, (6, 12))
             self.assertEqual([b.window_size for b in net.blocks], [8] * 18)
             self.assertEqual([b.shift_size for b in net.blocks], [0, 4] * 9)
+            self.assertEqual([b.drop_path for b in net.blocks], [0.2 * (i / 17) for i in range(18)])
+
+    def test_temporal_drop_path_and_legacy_weights(self):
+        block = SpatialBlock(16, 4, drop_path=0.5)
+        torch.manual_seed(42)
+        branch = torch.ones(32 * 13, 4, 16)
+        a, b = (block._drop_path(branch, 13).view(32, -1) for _ in range(2))
+        self.assertTrue(torch.equal(a, a[:, :1].expand_as(a)))
+        self.assertEqual(set(a.unique().tolist()), {0.0, 2.0})
+        self.assertFalse(torch.equal(a, b))
+        args = dict(dim=16, num_heads=4, depth=3, memory_layers=[2], memory_dim=8,
+                    latent_size=8, patch_size=2, window_size=2, shift_size=1)
+        old = MeTLFM(args, {}).eval()
+        new = MeTLFM(dict(args, drop_path_rate=0.2, weight_decay=0.01), {}).eval()
+        new.load_state_dict(old.state_dict(), strict=True)
+        inputs = torch.randn(2, 13, 4, 8, 8), torch.randn(2, 4, 8, 8), torch.rand(2)
+        torch.testing.assert_close(new(*inputs), old(*inputs), rtol=0, atol=0)
+        new.train()(*inputs).square().mean().backward()
+        self.assertTrue(all(p.grad is not None and p.grad.isfinite().all() for p in new.velocity.parameters()))
+        with self.assertRaisesRegex(ValueError, "drop_path_rate"):
+            MeTLFM(dict(args, drop_path_rate=1), {})
 
     def test_windows_match_dense_nonwrapping_mask_and_gradients(self):
         # Independent reference in original spatial order, including corners and edges.

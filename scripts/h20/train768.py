@@ -161,7 +161,14 @@ def check_state(path, signature, epoch=None, scan=False):
     sd = ck["state_dict"]
     main = {k[9:]: v for k, v in sd.items() if k.startswith("velocity.")}
     ema = {k[4:]: v for k, v in sd.items() if k.startswith("ema.")}
-    opt = ck["optimizer_states"][0]["state"]
+    adam = ck["optimizer_states"][0]
+    if signature.get("model", {}).get("window_size"):
+        groups = adam["param_groups"]
+        if (len(ck["optimizer_states"]) != 1 or ck.get("lr_schedulers") or not groups
+                or any(g["lr"] != signature["model"]["learning_rate"]
+                       or g["weight_decay"] != signature["model"]["weight_decay"] for g in groups)):
+            raise RuntimeError(f"Swin optimizer settings disagree with the checkpoint signature: {path}")
+    opt = adam["state"]
     if (sum(v.numel() for v in main.values()) != signature["params"] or main.keys() != ema.keys()
             or any(main[k].shape != ema[k].shape for k in main) or len(opt) != len(main)
             or any(int(s["step"]) != step for s in opt.values())):
@@ -209,6 +216,22 @@ def latest(out, signature):
         if path.exists():
             meta = check_state(path, signature)
             options.append((meta["epoch"], path, meta))
+    if not options and signature.get("swin_resume_checkpoint"):
+        path = Path(signature["swin_resume_checkpoint"])
+        if path.parent.resolve() == root.resolve():
+            raise ValueError("Use a separate output directory for the Swin continuation")
+        if (out / "events.jsonl").exists():
+            with (out / "events.jsonl").open() as log:
+                if any(json.loads(row).get("saved") for row in log if row.strip()):
+                    raise RuntimeError("Missing Swin continuation checkpoints")
+        # Only the original Swin plan may cross this boundary. Local resumes stay strict.
+        original = dict(signature, model=dict(signature["model"], weight_decay=1e-4))
+        del original["swin_resume_checkpoint"]
+        del original["model"]["drop_path_rate"]
+        meta = check_state(path, original)
+        if meta["epoch"] >= signature["max_epochs"]:
+            raise RuntimeError("No remaining Swin training epochs")
+        return path, dict(meta, reason="swin_resume")
     if not options:
         return None, None
     _, path, meta = max(options, key=lambda item: item[0])
@@ -235,6 +258,28 @@ class Storage(Checkpoint):
         checkpoint["h20"] = self.meta
 
     def on_train_start(self, trainer, pl_module):
+        if self.cfg.get("swin_resume_checkpoint"):
+            # Lightning has restored the old AdamW parameter groups, including their decay.
+            opt = trainer.optimizers[0]
+            step = trainer.global_step
+            if (step < 1 or step != trainer.current_epoch * math.ceil(pl_module.n_train / EFFECTIVE)
+                    or not opt.state or any(int(s["step"]) != step for s in opt.state.values())
+                    or any(g["lr"] != pl_module.learning_rate for g in opt.param_groups)):
+                raise RuntimeError("Swin progress or AdamW state was not restored")
+            for group in opt.param_groups:
+                group["weight_decay"] = pl_module.weight_decay
+            drop = pl_module.velocity.blocks[-1].drop_path
+            if drop != 0.2 or any(g["weight_decay"] != 0.01 for g in opt.param_groups):
+                raise RuntimeError("Incorrect Swin regularization after restore")
+            # A completed early stop would otherwise terminate again after one epoch.
+            previous_wait = self.early.wait_count
+            if previous_wait >= self.early.patience:
+                self.early.wait_count = 0
+            if trainer.is_global_zero:
+                record(self.out, dict(event="swin_resume", global_step=step, previous_wait=previous_wait,
+                                      wait_count=self.early.wait_count, best_val=float(self.early.best_score),
+                                      lr=opt.param_groups[0]["lr"], weight_decay=opt.param_groups[0]["weight_decay"],
+                                      drop_path_rate=drop))
         if trainer.is_global_zero:
             record(self.out, dict(event="start", next_epoch=trainer.current_epoch + 1,
                 global_step=trainer.global_step, wait_count=self.early.wait_count,
@@ -333,6 +378,7 @@ def signature_for(cfg, params, ntrain, nval):
     t = cfg["train_args"]
     return dict(schema=1, params=params, train=ntrain, val=nval,
                 model=cfg["model_args"], data=cfg["data_args"],
+                **({"swin_resume_checkpoint": t["swin_resume_checkpoint"]} if t.get("swin_resume_checkpoint") else {}),
                 **({"warm_start_checkpoint": t["warm_start_checkpoint"]} if t.get("warm_start_checkpoint") else {}),
                 **{k:t[k] for k in ("seed", "batch_size", "effective_batch", "precision", "gradient_clip_val",
                                     "max_epochs", "patience", "milestones", "checkpoint_interval")})
@@ -345,6 +391,14 @@ def production_config(path):
                     effective_batch=EFFECTIVE, checkpoint_interval=2, precision="bf16-mixed", accelerator="gpu")
     model = cfg["model_args"]
     steps, _ = rollout_schedule(model)
+    if t.get("swin_resume_checkpoint"):
+        if not Path(t["swin_resume_checkpoint"]).is_absolute():
+            raise ValueError("swin_resume_checkpoint requires an absolute path")
+        if (steps or t.get("resume_from_checkpoint") or t.get("warm_start_checkpoint")
+                or model.get("window_size") != 8 or model.get("shift_size") != 4
+                or model.get("weight_decay") != 0.01 or model.get("drop_path_rate") != 0.2
+                or model["learning_rate"] != 1e-4):
+            raise ValueError("Unexpected Swin continuation plan")
     if steps:
         required.update(max_epochs=50, patience=50, milestones=list(range(5, 51, 5)))
         if steps[-1] != 12 or not t.get("warm_start_checkpoint") or cfg["data_args"]["out_frames"] != 1:
@@ -471,6 +525,8 @@ def main():
     parser.add_argument("--pause-epoch", type=int)
     args = parser.parse_args()
     cfg = production_config(args.config)
+    if cfg["train_args"].get("swin_resume_checkpoint") and args.mode not in ("check", "train"):
+        parser.error("The Swin continuation requires check or train mode")
     if args.mode == "check":
         preflight(cfg)
         return
