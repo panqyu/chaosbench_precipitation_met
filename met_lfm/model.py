@@ -1,4 +1,4 @@
-"""MeT velocity field and single-frame conditional flow matching."""
+"""Conditional flow matching for single-frame and joint SEVIR forecasts."""
 
 import copy
 import math
@@ -13,6 +13,23 @@ from torch.utils.checkpoint import checkpoint
 
 from met_lfm.config import rollout_schedule
 from met_lfm.looped_dit import LoopedDiTVelocityNet
+
+
+@torch.no_grad()
+def c2ot_noise(history, target, noise, weight):
+    """C²OT (Cheng et al., ICCV 2025, Eqs. 10, 12), within one rank's microbatch."""
+    from scipy.optimize import linear_sum_assignment
+
+    # Row i keeps (history_i, target_i). Column j offers noise_j with history_j.
+    # Use the squared distance sum, not the per-pixel mean, to set the cost scale.
+    with torch.autocast(device_type=target.device.type, enabled=False):
+        conditions = F.normalize(history.float().flatten(1), dim=1)
+        penalty = (1 - conditions @ conditions.T).clamp_min_(0)
+        penalty.fill_diagonal_(0)
+        cost = torch.cdist(target.float().flatten(1), noise.float().flatten(1)).square_()
+        cost.add_(penalty, alpha=weight)
+    _, columns = linear_sum_assignment(cost.cpu().numpy())
+    return noise.index_select(0, torch.as_tensor(columns, device=noise.device))
 
 
 def fourier_ap_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -106,10 +123,60 @@ class TokenMemory(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         batch, time, patches, dim = tokens.shape
         sequences = self.input_norm(tokens).transpose(1, 2).reshape(batch * patches, time, dim)
-        history, state = self.gru(sequences, state)
+        history, state = self._recur(sequences, state)
         memory = self.readout(self.state_norm(history))
         memory = memory.reshape(batch, patches, time, dim).transpose(1, 2)
         return tokens + memory, state
+
+    def _recur(self, sequences, state):
+        return self.gru(sequences, state)
+
+
+class MotionAwareTokenMemory(TokenMemory):
+    """Align the previous token grid before each causal history update."""
+
+    def __init__(self, dim: int, memory_dim: int, grid: int):
+        super().__init__(dim, memory_dim)
+        self.grid = grid
+        axis = (torch.arange(grid, dtype=torch.float32) + 0.5) * (2 / grid) - 1
+        y, x = torch.meshgrid(axis, axis, indexing="ij")
+        self.register_buffer("centers", torch.stack((x, y), dim=-1), persistent=False)
+        self.offset = nn.Sequential(
+            nn.Conv2d(dim + memory_dim, 64, 1), nn.SiLU(), nn.Conv2d(64, 2, 3, padding=1)
+        )
+        # Start with the unshifted GRU. The gate is shared across channels at each token.
+        nn.init.zeros_(self.offset[-1].weight)
+        nn.init.zeros_(self.offset[-1].bias)
+        self.gate = nn.Conv2d(dim + 2 * memory_dim, 1, 1)
+
+    def _fuse(self, current, state):
+        n = self.grid
+        x = current.reshape(-1, n, n, self.gru.input_size).permute(0, 3, 1, 2)
+        prev = state.reshape(-1, n, n, self.gru.hidden_size).permute(0, 3, 1, 2)
+        features = torch.cat((x, prev), dim=1)
+        # Backward sampling offsets (dx, dy) in token units, at most two per axis.
+        # Keep sub-token coordinates and interpolation in FP32 under BF16 autocast.
+        delta = 2 * self.offset(features).permute(0, 2, 3, 1).float().tanh()
+        coords = self.centers + delta * (2 / n)
+        aligned = F.grid_sample(prev.float(), coords, mode="bilinear", padding_mode="border",
+                                align_corners=False)
+        gate = self.gate(torch.cat((features, aligned.to(features.dtype)), dim=1)).float().sigmoid()
+        # cuDNN can return FP16 states under autocast. Reduce the gate gradient across
+        # channels in FP32 before rounding, otherwise small displacements lose it.
+        fused = torch.lerp(prev.float(), aligned, gate).to(prev.dtype)
+        return fused.permute(0, 2, 3, 1).reshape_as(state).contiguous()
+
+    def _recur(self, sequences, state):
+        # A supplied prefix is read by the noisy target. Never estimate motion from it.
+        if state is not None:
+            return self.gru(sequences, state)
+        outputs = []
+        for frame in sequences.split(1, dim=1):
+            if state is not None:
+                state = self._fuse(frame[:, 0], state)
+            output, state = self.gru(frame, state)
+            outputs.append(output)
+        return torch.cat(outputs, dim=1), state
 
 
 class MeTVelocityNet(nn.Module):
@@ -125,9 +192,10 @@ class MeTVelocityNet(nn.Module):
         num_heads: int,
         memory_layers: tuple[int, ...],
         memory_dim: int,
-        window_size: int = 0,
-        shift_size: int = 0,
+        window_size: int | list[int] = 0,
+        shift_size: int | list[int] = 0,
         drop_path_rate: float = 0.0,
+        motion_aware_gru: bool = False,
     ):
         super().__init__()
         if not 0 <= drop_path_rate < 1:
@@ -147,10 +215,21 @@ class MeTVelocityNet(nn.Module):
         self.latent_size = latent_size
         self.patch_size = patch_size
         self.patch_grid = latent_size // patch_size
-        if type(window_size) is not int or window_size < 0 or (window_size and self.patch_grid % window_size):
-            raise ValueError("window_size must be zero or a positive divisor of the patch grid.")
-        if type(shift_size) is not int or shift_size < 0 or (shift_size and shift_size >= window_size):
-            raise ValueError("shift_size must be zero for global attention or in [0, window_size).")
+        # Each memory update ends a stage. The last stage feeds the velocity head.
+        ends = (*memory_layers, depth) if memory_layers[-1] < depth else memory_layers
+        if type(window_size) is int and type(shift_size) is int:
+            window_size = [window_size] * len(ends)
+            shift_size = [shift_size] * len(ends)
+        if (not isinstance(window_size, list) or not isinstance(shift_size, list)
+                or len(window_size) != len(ends) or len(shift_size) != len(ends)):
+            raise ValueError("Provide window_size and shift_size as two integers or one pair per stage.")
+        windows = []
+        for end, window, shift in zip(ends, window_size, shift_size):
+            if type(window) is not int or window < 0 or (window and self.patch_grid % window):
+                raise ValueError("window_size must be zero or a positive divisor of the patch grid.")
+            if type(shift) is not int or shift < 0 or (shift and shift >= window):
+                raise ValueError("shift_size must be zero for global attention or in [0, window_size).")
+            windows.extend([(window, shift)] * (end - len(windows)))
         self.dim = dim
         self.memory_layers = memory_layers
 
@@ -166,11 +245,17 @@ class MeTVelocityNet(nn.Module):
         self.register_buffer("flow_frequencies", frequencies, persistent=False)
         self.flow_embed = nn.Sequential(nn.Linear(2 * half, dim), nn.SiLU(), nn.Linear(dim, dim))
         self.blocks = nn.ModuleList(
-            SpatialBlock(dim, num_heads, self.patch_grid, window_size, shift_size if i % 2 else 0,
+            SpatialBlock(dim, num_heads, self.patch_grid, window, shift if i % 2 else 0,
                          drop_path=drop_path_rate * (i / max(1, depth - 1)))
-            for i in range(depth)
+            for i, (window, shift) in enumerate(windows)
         )
-        self.memory = nn.ModuleDict({str(layer): TokenMemory(dim, memory_dim) for layer in memory_layers})
+        if type(motion_aware_gru) is not bool:
+            raise ValueError("motion_aware_gru must be a boolean.")
+        self.memory = nn.ModuleDict({
+            str(layer): MotionAwareTokenMemory(dim, memory_dim, self.patch_grid) if motion_aware_gru
+            else TokenMemory(dim, memory_dim)
+            for layer in memory_layers
+        })
         self.velocity_head = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, 4 * patch_size**2))
 
     def _embed_frames(self, frames: torch.Tensor, start: int) -> torch.Tensor:
@@ -225,15 +310,15 @@ class MeTVelocityNet(nn.Module):
 
 
 class MeTLFM(pl.LightningModule):
-    """Train on normalized latent windows and roll forward one sampled frame at a time."""
+    """Learn a conditional flow over one frame or a block of future latents."""
 
     def __init__(self, model_args: dict, data_args: dict):
         super().__init__()
         self.save_hyperparameters()
         self.in_frames = int(data_args.get("in_frames", 13))
         self.out_frames = data_args.get("out_frames", 1)
-        if self.out_frames != 1:
-            raise ValueError("MeTLFM training requires data_args.out_frames = 1.")
+        if type(self.out_frames) is not int or self.out_frames < 1:
+            raise ValueError("data_args.out_frames must be a positive integer.")
         self.latent_size = int(model_args.get("latent_size", 48))
         self.fm_sigma = float(model_args.get("fm_sigma", 0.01))
         self.sample_steps = int(model_args.get("sample_steps", 10))
@@ -245,6 +330,13 @@ class MeTLFM(pl.LightningModule):
             raise ValueError("Expected fm_sigma >= 0, sample_steps >= 1, and 0 <= ema_decay < 1.")
 
         backbone = model_args.get("backbone", "met")
+        if backbone != "met" and model_args.get("motion_aware_gru"):
+            raise ValueError("motion_aware_gru requires the MeT backbone.")
+        self.c2ot_weight = float(model_args.get("c2ot_weight", 0))
+        if not math.isfinite(self.c2ot_weight) or self.c2ot_weight < 0:
+            raise ValueError("c2ot_weight must be finite and nonnegative.")
+        if self.c2ot_weight and backbone != "met":
+            raise ValueError("C²OT requires the MeT backbone.")
         self.fourier_ap_weight = float(model_args.get("fourier_ap_weight", 0))
         self.rollout_weight = float(model_args.get("rollout_weight", 0))
         self.rollout_steps, self.rollout_probs = rollout_schedule(model_args)
@@ -263,6 +355,8 @@ class MeTLFM(pl.LightningModule):
         )
         self.deep_supervision = False
         if backbone == "met":
+            if self.out_frames != 1:
+                raise ValueError("MeT requires data_args.out_frames = 1.")
             self.velocity = MeTVelocityNet(
                 **common,
                 depth=int(model_args.get("depth", 6)),
@@ -271,10 +365,12 @@ class MeTLFM(pl.LightningModule):
                 window_size=model_args.get("window_size", 0),
                 shift_size=model_args.get("shift_size", 0),
                 drop_path_rate=float(model_args.get("drop_path_rate", 0.0)),
+                motion_aware_gru=model_args.get("motion_aware_gru", False),
             )
         elif backbone == "looped_dit":
             self.velocity = LoopedDiTVelocityNet(
                 **common,
+                out_frames=self.out_frames,
                 loop_split=tuple(model_args.get("loop_split", [2, 2, 2])),
                 num_loops=int(model_args.get("num_loops", 4)),
                 use_xsa=bool(model_args.get("use_xsa", True)),
@@ -287,11 +383,14 @@ class MeTLFM(pl.LightningModule):
     def forward(self, history: torch.Tensor, x_s: torch.Tensor, flow_time: torch.Tensor) -> torch.Tensor:
         return self.velocity(history, x_s, flow_time)
 
-    def _flow_step(self, history, target, velocity, *, supervise_exits=False, recompute=False):
-        """Draw a fresh CFM path for one lead time."""
+    def _flow_step(self, history, target, velocity, *, supervise_exits=False, recompute=False, train_cfm=False):
+        """One flow time per example, shared by all leads in the target block."""
         noise = torch.randn_like(target)
+        if train_cfm and self.c2ot_weight and len(target) > 1:
+            noise = c2ot_noise(history, target, noise, self.c2ot_weight)
         time = torch.rand(target.shape[0], device=target.device)
-        x_s = torch.lerp(noise, target, time.to(target.dtype)[:, None, None, None])
+        weight = time.to(target.dtype).view(target.shape[0], *([1] * (target.ndim - 1)))
+        x_s = torch.lerp(noise, target, weight)
         if self.fm_sigma > 0:
             x_s = x_s + self.fm_sigma * torch.randn_like(x_s)
         v_target = (target - noise).float()
@@ -319,7 +418,7 @@ class MeTLFM(pl.LightningModule):
             history = torch.cat((history, generated), dim=1)[:, -self.in_frames:]
             # Autocast may reuse detached no-grad weights in the supervised forward.
             torch.clear_autocast_cache()
-        loss, _, _ = self._flow_step(history, future[:, k - 1], self.velocity)
+        loss, _, _ = self._flow_step(history, future[:, k - 1], self.velocity, train_cfm=True)
         self._log_train_terms({"train_rollout_k": loss.new_tensor(k), "train_fm_loss": loss.detach()},
                               len(history))
         return loss
@@ -331,13 +430,14 @@ class MeTLFM(pl.LightningModule):
         history, future = batch
         rollout = train_aux and self.rollout_weight > 0
         stochastic = train_aux and self.rollout_steps
-        frames = self.rollout_steps[-1] if stochastic else (2 if rollout else 1)
+        frames = self.rollout_steps[-1] if stochastic else (2 if rollout else self.out_frames)
         if future.ndim != 5 or future.shape[1:] != (frames, 4, self.latent_size, self.latent_size):
             raise ValueError(f"Expected normalized target latents [B, {frames}, 4, H, W].")
         if stochastic:
             return self._pushforward_loss(history, future, batch_idx)
+        target = future if self.out_frames > 1 else future[:, 0]
         loss, noise, pred = self._flow_step(
-            history, future[:, 0], velocity, supervise_exits=supervise_exits, recompute=rollout
+            history, target, velocity, supervise_exits=supervise_exits, recompute=rollout, train_cfm=train_aux
         )
         if not train_aux or not (self.fourier_ap_weight or rollout):
             return loss
@@ -352,7 +452,7 @@ class MeTLFM(pl.LightningModule):
             # fresh, no-grad forecast from history and independent Gaussian noise.
             first = self.forecast_latents(history, n_frames=1, use_ema=False)
             shifted = torch.cat((history[:, 1:], first), dim=1)
-            second, _, _ = self._flow_step(shifted, future[:, 1], velocity, recompute=True)
+            second, _, _ = self._flow_step(shifted, future[:, 1], velocity, recompute=True, train_cfm=True)
             terms["train_rollout_loss"] = second.detach()
             loss = loss + self.rollout_weight * second
         self._log_train_terms(terms, len(history))
@@ -374,7 +474,7 @@ class MeTLFM(pl.LightningModule):
 
     def on_load_checkpoint(self, checkpoint):
         saved = (checkpoint.get("hyper_parameters") or {}).get("model_args", {})
-        for key in ("window_size", "shift_size"):
+        for key in ("window_size", "shift_size", "c2ot_weight", "motion_aware_gru"):
             if saved.get(key, 0) != self.hparams.model_args.get(key, 0):
                 raise ValueError(f"Resume requires the same {key} as the training checkpoint.")
         if self.rollout_steps:
@@ -387,6 +487,9 @@ class MeTLFM(pl.LightningModule):
             raise ValueError("Provide warm_start_checkpoint from a separate baseline run.")
         source = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
         args = source["hyper_parameters"]["model_args"]
+        if self.in_frames == 6 and any(args.get(k) != self.hparams.model_args.get(k)
+                                       for k in ("window_size", "shift_size")):
+            raise ValueError("Six-frame warm start requires the same Swin windows and shifts")
         if (args.get("backbone", "met") != "met" or args.get("rollout_mode") or args.get("rollout_weight")
                 or args.get("fourier_ap_weight") or args.get("num_heads", 6) != self.velocity.blocks[0].num_heads):
             raise ValueError("Expected a matching single-step MeT baseline checkpoint.")
@@ -409,6 +512,14 @@ class MeTLFM(pl.LightningModule):
                 for avg, current in zip(self.ema.parameters(), self.velocity.parameters()):
                     avg.lerp_(current, 1.0 - self.ema_decay)
 
+    @staticmethod
+    def _euler(net, prefix, x, steps):
+        dt = 1.0 / steps
+        for step in range(steps):
+            flow_time = torch.full((x.shape[0],), step * dt, device=x.device, dtype=torch.float32)
+            x = x + dt * net.predict_velocity(x, flow_time, prefix)
+        return x
+
     @torch.no_grad()
     def forecast_latents(
         self,
@@ -418,7 +529,7 @@ class MeTLFM(pl.LightningModule):
         generator: torch.Generator | None = None,
         use_ema: bool | None = None,
     ) -> torch.Tensor:
-        """Return normalized latents [B, n_frames, 4, H, W] from a normalized history."""
+        """Integrate each block jointly, sliding the history only between blocks."""
         steps = self.sample_steps if steps is None else steps
         if n_frames < 1 or steps < 1:
             raise ValueError("n_frames and steps must be positive.")
@@ -428,16 +539,18 @@ class MeTLFM(pl.LightningModule):
         net = self.ema if use_ema else self.velocity
 
         predictions = []
-        dt = 1.0 / steps
-        for _ in range(n_frames):
+        for start in range(0, n_frames, self.out_frames):
             prefix = net.encode_history(history)
-            x = torch.randn(
-                history[:, -1].shape, device=history.device, dtype=history.dtype, generator=generator
-            )
-            for step in range(steps):
-                flow_time = torch.full((x.shape[0],), step * dt, device=x.device, dtype=torch.float32)
-                x = x + dt * net.predict_velocity(x, flow_time, prefix)
-            predictions.append(x)
-            history = torch.cat((history[:, 1:], x[:, None]), dim=1)
+            # Draw in lead order so paired single-frame and joint runs see the same noise.
+            noise = [
+                torch.randn(history[:, -1].shape, device=history.device, dtype=history.dtype, generator=generator)
+                for _ in range(self.out_frames)
+            ]
+            x = noise[0] if self.out_frames == 1 else torch.stack(noise, dim=1)
+            x = self._euler(net, prefix, x, steps)
+            block = x[:, None] if self.out_frames == 1 else x
+            predictions.append(block)
+            if start + self.out_frames < n_frames:
+                history = torch.cat((history, block), dim=1)[:, -self.in_frames:]
 
-        return torch.stack(predictions, dim=1)
+        return torch.cat(predictions, dim=1)[:, :n_frames]

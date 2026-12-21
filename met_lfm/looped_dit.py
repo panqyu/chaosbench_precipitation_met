@@ -103,8 +103,8 @@ class RadarBlock(nn.Module):
         return history, target
 
 
-def patch_embed(channels, patch_size, dim):
-    bottleneck = min(dim, 128)
+def patch_embed(channels, patch_size, dim, *, width=128):
+    bottleneck = min(dim, width)
     layers = nn.Sequential(
         nn.Conv2d(channels, bottleneck, patch_size, stride=patch_size, bias=False),
         nn.Conv2d(bottleneck, dim, 1),
@@ -120,16 +120,17 @@ class LoopedDiTVelocityNet(nn.Module):
 
     def __init__(
         self, in_frames: int, latent_size: int, patch_size: int, dim: int, num_heads: int,
-        loop_split: tuple[int, int, int], num_loops: int, use_xsa: bool,
+        loop_split: tuple[int, int, int], num_loops: int, use_xsa: bool, out_frames: int = 1,
     ):
         super().__init__()
-        if min(in_frames, latent_size, patch_size, dim, num_heads, num_loops) < 1:
+        if min(in_frames, out_frames, latent_size, patch_size, dim, num_heads, num_loops) < 1:
             raise ValueError("Frame count, dimensions and num_loops must be positive.")
         if latent_size % patch_size or dim % (4 * num_heads):
             raise ValueError("patch_size must divide latent_size and head_dim must be divisible by 4.")
         if len(loop_split) != 3 or min(loop_split) < 1:
             raise ValueError("loop_split requires three positive depths for pre, core and post.")
         self.in_frames = in_frames
+        self.out_frames = out_frames
         self.latent_size = latent_size
         self.patch_size = patch_size
         self.grid = latent_size // patch_size
@@ -137,7 +138,11 @@ class LoopedDiTVelocityNet(nn.Module):
 
         # Ordered frames occupy separate input channels at each spatial location.
         self.history_embed = patch_embed(4 * in_frames, patch_size, dim)
-        self.target_embed = patch_embed(4, patch_size, dim)
+        # One spatial token covers every lead. A 12-frame 2x2 patch has 192 values,
+        # so avoid squeezing its independent noise through the single-frame 128-wide stem.
+        target_patch = 4 * out_frames * patch_size**2
+        width = max(128, target_patch) if out_frames > 1 else 128
+        self.target_embed = patch_embed(4 * out_frames, patch_size, dim, width=width)
         half = dim // 2
         self.register_buffer("frequencies", torch.exp(-math.log(10000) * torch.arange(half) / half),
                              persistent=False)
@@ -157,7 +162,7 @@ class LoopedDiTVelocityNet(nn.Module):
         self.post = nn.ModuleList(
             RadarBlock(dim, num_heads, update_history=i < post - 1) for i in range(post)
         )
-        self.head = nn.Sequential(RMSNorm(dim), nn.Linear(dim, 4 * patch_size**2))
+        self.head = nn.Sequential(RMSNorm(dim), nn.Linear(dim, target_patch))
         nn.init.zeros_(self.head[-1].weight)
         nn.init.zeros_(self.head[-1].bias)
 
@@ -175,10 +180,15 @@ class LoopedDiTVelocityNet(nn.Module):
         for block in self.post:
             history, target = block(history, target, self.rope)
         p, g = self.patch_size, self.grid
-        patches = self.head(target).reshape(target.shape[0], g, g, p, p, 4)
-        return patches.permute(0, 5, 1, 3, 2, 4).reshape(-1, 4, g * p, g * p).float()
+        patches = self.head(target).reshape(target.shape[0], g, g, p, p, self.out_frames, 4)
+        frames = patches.permute(0, 5, 6, 1, 3, 2, 4).reshape(
+            target.shape[0], self.out_frames, 4, g * p, g * p
+        )
+        return (frames[:, 0] if self.out_frames == 1 else frames).float()
 
     def predict_velocity(self, x_s, flow_time, prefix, *, return_exits=False):
+        if self.out_frames > 1:
+            x_s = x_s.flatten(1, 2)  # [B,T,4,H,W] -> [B,4*T,H,W] in forecast order
         target = self.target_embed(x_s).flatten(2).transpose(1, 2)
         angles = 1000.0 * flow_time.float()[:, None] * self.frequencies.float()
         time = self.time_embed(torch.cat((angles.cos(), angles.sin()), dim=-1).to(target.dtype))

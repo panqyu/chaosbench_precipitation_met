@@ -98,6 +98,76 @@ class ValidationEvalTest(unittest.TestCase):
         self.assertEqual(report["num_available"], 4)
         self.assertIn("部分窗口", (self.root / "comparison.md").read_text(encoding="utf-8"))
 
+    def test_c2ot_pair_uses_same_noise_and_checks_training_weight(self):
+        cfg = load_config(self.met[0])
+        cfg["model_args"]["c2ot_weight"] = 576.
+        path, weights = self.root / "c2ot.yaml", self.root / "c2ot.ckpt"
+        path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+        args = self.common + ["--compare-config", str(path), "--compare-checkpoint"]
+        with self.assertRaisesRegex(ValueError, "c2ot_weight"):
+            self.run_cli(args + [self.met[1]])
+        ckpt = torch.load(self.met[1], weights_only=True)
+        ckpt["hyper_parameters"]["model_args"] = cfg["model_args"]
+        torch.save(ckpt, weights)
+        _, encoder, draws = self.run_cli(args + [str(weights), "--limit-samples", "2"])
+        encoder.assert_called_once()
+        for i in range(4):
+            torch.testing.assert_close(draws[i], draws[4+i])
+        report = self.read("comparison.json")
+        self.assertEqual(report["delta"], "c2ot - baseline")
+        self.assertEqual(report["c2ot_weight"], 576.)
+        self.assertEqual(report["summary"]["MSE ↓"]["delta"], 0)
+        self.assertNotIn("Looped", (self.root / "comparison.md").read_text(encoding="utf8"))
+
+    def test_paired_block_forecasts_use_matching_lead_noise(self):
+        for block in (2, 3):
+            self.data["out_frames"] = block
+            self.model_files("looped_dit")
+            _, _, draws = self.run_cli(self.paired + ["--members", "1"])
+            for base in (0, 2 + block):
+                for lead in range(2):
+                    torch.testing.assert_close(draws[base + lead], draws[base + 2 + lead])
+            loop = self.read("looped_dit/metrics.json")
+            self.assertEqual((loop["out_frames"], loop["velocity_evals_per_member"]), (block, 1))
+            self.assertEqual(self.read("met/metrics.json")["velocity_evals_per_member"], 2)
+            self.assertEqual(self.read("comparison.json")["looped_out_frames"], block)
+
+    def test_exposure_pair_uses_independent_best_checkpoints(self):
+        cfg = load_config(self.loop[0])
+        ckpt = torch.load(self.loop[1], weights_only=False)
+        ckpt.update(epoch=88, global_step=21538)
+        torch.save(ckpt, self.loop[1])
+        cfg["data_args"]["include_val_test_in_train"] = True
+        path, weights = self.root / "exposed.yaml", self.root / "exposed.ckpt"
+        path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+        args = ["eval.py", "--config", self.loop[0], "--checkpoint", self.loop[1],
+                "--compare-config", str(path), "--compare-checkpoint", str(weights), "--split", "test"]
+        with self.assertRaisesRegex(ValueError, "include_val_test_in_train"):
+            self.run_cli(args[:-3] + [self.loop[1]])
+        ckpt["hyper_parameters"]["data_args"] = cfg["data_args"]
+        torch.save(dict(ckpt, epoch=94, global_step=22990), weights)
+        build, _, _ = self.run_cli(args)
+        self.assertEqual(build.call_args.args[1], "test")
+        self.assertTrue(self.read("exposed/metrics.json")["include_val_test_in_train"])
+        self.assertEqual(self.read("baseline/metrics.json")["mse_from_mean_mean"],
+                         self.read("exposed/metrics.json")["mse_from_mean_mean"])
+        report = self.read("comparison.json")
+        self.assertEqual(report["delta"], "exposed - baseline")
+        self.assertEqual(report["summary"]["MSE ↓"]["delta"], 0)
+        self.assertNotIn("global_step", report)
+        text = (self.root / "comparison.md").read_text(encoding="utf-8")
+        self.assertIn("数据泄漏", text)
+        for group, epoch, step in (("baseline", 88, 21538), ("exposed", 94, 22990)):
+            scores = self.read(f"{group}/metrics.json")
+            self.assertEqual((scores["epoch"], scores["global_step"]), (epoch, step))
+            self.assertEqual((report[f"{group}_epoch"], report[f"{group}_global_step"]), (epoch, step))
+            self.assertIn(f"epoch {epoch}（{step} 步）", text)
+
+        last = self.root / "last.ckpt"
+        torch.save(ckpt, last)
+        with self.assertRaisesRegex(ValueError, "mix"):
+            self.run_cli(args[:-3] + [str(last)])
+
     def test_single_split_selection(self):
         for flags, split in [([], "test"), (["--split", "val"], "val")]:
             self.run_cli(self.common + flags + ["--limit-samples", "1", "--members", "1"])

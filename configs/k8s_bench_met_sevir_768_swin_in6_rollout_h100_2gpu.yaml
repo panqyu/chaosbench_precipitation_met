@@ -1,0 +1,93 @@
+# 仅顺序测速 BS 26、34。每组独立初始化，不保存权重，不启动正式训练。
+# kubectl create -f configs/k8s_bench_met_sevir_768_swin_in6_rollout_h100_2gpu.yaml
+# kubectl -n qihou-namespace logs -f job/bench-met-sevir-768-swin-in6-rollout-h100-2gpu
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: bench-met-sevir-768-swin-in6-rollout-h100-2gpu
+  namespace: qihou-namespace
+  labels:
+    bingokube.bingosoft.net/tenant: bkt8wg83
+    job-name: bench-met-sevir-768-swin-in6-rollout-h100-2gpu
+spec:
+  backoffLimit: 0
+  completionMode: NonIndexed
+  completions: 1
+  parallelism: 1
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      annotations:
+        bingokube-nvs.bingosoft.net/networkInterfaces: '{"networkInterface":[{"virtualNetworkId":"vn-57d96496","isDefaultGateway":true}]}'
+        bingomatrix.bingosoft.net/ai-device-type: container0:Device
+        bingomatrix.bingosoft.net/isRDMAHostModel: "true"
+        bingomatrix.bingosoft.net/vgpu-model-to-use: '[NVIDIA H100 80GB HBM3]'
+        bingomatrix.bingosoft.net/vgpu-type: full
+      labels:
+        bingokube.bingosoft.net/vnId-vn-57d96496: ""
+        job-name: bench-met-sevir-768-swin-in6-rollout-h100-2gpu
+    spec:
+      containers:
+      - name: container0
+        image: registry.bingosoft.net/pytorch/pytorch:2.11.0-cuda12.8-mamba3-scipy-mpl
+        imagePullPolicy: IfNotPresent
+        command: ["/bin/bash", "-c"]
+        workingDir: /workspace/share/code/precipitation/chaosbench_precipitation_met
+        env:
+        - name: MET_CONFIG
+          value: configs/met_sevir_768_swin_in6_rollout_h100_2gpu.yaml
+        args:
+        - |
+          set -euo pipefail
+          export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1}"
+          export PYTHONUNBUFFERED=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 BLOSC_NTHREADS=1 OPENBLAS_NUM_THREADS=1
+          export TORCH_NCCL_ASYNC_ERROR_HANDLING=1 PYTORCH_ALLOC_CONF=expandable_segments:True
+          python -c 'import torch; assert torch.cuda.device_count() == 2 and all("H100" in torch.cuda.get_device_name(i) for i in range(2)), "Expected two H100 GPUs"'
+          out=outputs/met_sevir_768_swin_in6_rollout_h100_2gpu/bench
+          mkdir -p "$out"
+          log=$(mktemp "$out/bench.XXXXXXXX")
+          echo "Benchmark log $log"
+          for bs in 26 34; do
+            python -m torch.distributed.run --standalone --nproc-per-node=2 --module scripts.h20.bench_swin_in6 \
+              --config "$MET_CONFIG" --batch-size "$bs" 2>&1 | tee -a "$log"
+          done
+        resources:
+          limits:
+            cpu: "48"
+            memory: 256Gi
+            nvidia.com/vgpu: "2"
+            nvidia.com/vgpu-cores: "200"
+            nvidia.com/vgpu-mem: "162178"
+          requests:
+            cpu: "48"
+            memory: 256Gi
+            nvidia.com/vgpu: "2"
+            nvidia.com/vgpu-cores: "200"
+            nvidia.com/vgpu-mem: "162178"
+        volumeMounts:
+        - mountPath: /workspace
+          name: pvc-sqptxi
+        - mountPath: /workspace/data
+          name: hostpath-ciftfn
+        - mountPath: /workspace/tmp
+          name: hostpath-nmenbf
+        - mountPath: /dev/shm
+          name: shm-p8vsuj
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 30
+      volumes:
+      - name: pvc-sqptxi
+        persistentVolumeClaim:
+          claimName: panqy
+      - name: hostpath-ciftfn
+        hostPath:
+          path: /share/data
+          type: ""
+      - name: hostpath-nmenbf
+        hostPath:
+          path: /share/tmp
+          type: ""
+      - name: shm-p8vsuj
+        emptyDir:
+          medium: Memory
+          sizeLimit: 64Gi

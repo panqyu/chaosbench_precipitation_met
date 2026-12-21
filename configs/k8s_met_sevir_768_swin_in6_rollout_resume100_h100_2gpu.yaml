@@ -1,0 +1,108 @@
+# 原任务完成第 50 轮后提交。双卡 H100，从完整断点继续训练至第 100 轮。
+# kubectl create -f configs/k8s_met_sevir_768_swin_in6_rollout_resume100_h100_2gpu.yaml
+# kubectl -n qihou-namespace logs -f job/met-sevir-768-swin-in6-rollout-resume100-h100-2gpu
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: met-sevir-768-swin-in6-rollout-resume100-h100-2gpu
+  namespace: qihou-namespace
+  labels:
+    bingokube.bingosoft.net/tenant: bkt8wg83
+    job-name: met-sevir-768-swin-in6-rollout-resume100-h100-2gpu
+spec:
+  backoffLimit: 0
+  completionMode: NonIndexed
+  completions: 1
+  parallelism: 1
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      annotations:
+        bingokube-nvs.bingosoft.net/networkInterfaces: '{"networkInterface":[{"virtualNetworkId":"vn-57d96496","isDefaultGateway":true}]}'
+        bingomatrix.bingosoft.net/ai-device-type: container0:Device
+        bingomatrix.bingosoft.net/isRDMAHostModel: "true"
+        bingomatrix.bingosoft.net/vgpu-model-to-use: '[NVIDIA H100 80GB HBM3]'
+        bingomatrix.bingosoft.net/vgpu-type: full
+      labels:
+        bingokube.bingosoft.net/vnId-vn-57d96496: ""
+        job-name: met-sevir-768-swin-in6-rollout-resume100-h100-2gpu
+    spec:
+      containers:
+      - name: container0
+        image: registry.bingosoft.net/pytorch/pytorch:2.11.0-cuda12.8-mamba3-scipy-mpl
+        imagePullPolicy: IfNotPresent
+        command: ["/bin/bash", "-c"]
+        workingDir: /workspace/share/code/precipitation/chaosbench_precipitation_met
+        env:
+        - name: MET_CONFIG
+          value: configs/met_sevir_768_swin_in6_rollout_resume100_h100_2gpu.yaml
+        args:
+        - |
+          set -euo pipefail
+          export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1}"
+          run_dir=/workspace/share/code/precipitation/chaosbench_precipitation_met/runs/met_sevir_768_swin_in6_rollout_resume100_h100_2gpu
+          mkdir -p "$run_dir"
+          exec > >(tee -a "$run_dir/console.log") 2>&1
+          python - "$MET_CONFIG" "$run_dir" <<'PY'
+          import sys
+          from pathlib import Path
+          import torch
+          from scripts.h20.train768 import accumulation, production_config
+
+          if torch.cuda.device_count() != 2 or not all("H100" in torch.cuda.get_device_name(i) for i in range(2)):
+              raise SystemExit("Expected two H100 GPUs")
+          train = production_config(sys.argv[1])["train_args"]
+          if train.get("max_epochs") != 100 or not train.get("resume_from_checkpoint"):
+              raise SystemExit("Expected the 50-to-100 rollout continuation configuration")
+          if Path(train["output_dir"]) != Path(sys.argv[2]):
+              raise SystemExit("Unexpected continuation output directory")
+          world, bs = train["devices"], train["batch_size"]
+          steps = accumulation(world, bs)
+          if (world, bs, steps, train["effective_batch"]) != (2, 34, 6, 408):
+              raise SystemExit(f"Expected 2 x 34 x 6 = 408 for rollout, check {sys.argv[1]}")
+          print(f"Rollout batch: {world} GPUs x {bs} windows x {steps} accumulation steps = {world * bs * steps}")
+          PY
+          # Windows 经 rsync 同步的脚本可能带 CRLF。保留 $0 以便启动器定位仓库。
+          launcher=scripts/h20/run768.sh
+          script=$(tr -d '\r' < "$launcher")
+          exec bash -c "$script" "$launcher" start
+        resources:
+          limits:
+            cpu: "48"
+            memory: 256Gi
+            nvidia.com/vgpu: "2"
+            nvidia.com/vgpu-cores: "200"
+            nvidia.com/vgpu-mem: "162178"
+          requests:
+            cpu: "48"
+            memory: 256Gi
+            nvidia.com/vgpu: "2"
+            nvidia.com/vgpu-cores: "200"
+            nvidia.com/vgpu-mem: "162178"
+        volumeMounts:
+        - mountPath: /workspace
+          name: pvc-sqptxi
+        - mountPath: /workspace/data
+          name: hostpath-ciftfn
+        - mountPath: /workspace/tmp
+          name: hostpath-nmenbf
+        - mountPath: /dev/shm
+          name: shm-p8vsuj
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 30
+      volumes:
+      - name: pvc-sqptxi
+        persistentVolumeClaim:
+          claimName: panqy
+      - name: hostpath-ciftfn
+        hostPath:
+          path: /share/data
+          type: ""
+      - name: hostpath-nmenbf
+        hostPath:
+          path: /share/tmp
+          type: ""
+      - name: shm-p8vsuj
+        emptyDir:
+          medium: Memory
+          sizeLimit: 72Gi

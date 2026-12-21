@@ -1,0 +1,68 @@
+# 仅供 scripts/h20/run768.sh 和对应的双卡 Job 使用。第 51–100 轮全状态续训。
+# 首次只需单独上传原服务器第 50 轮完整断点。中断后优先恢复本次输出目录的最新断点。
+model_args:
+  latent_size: 48
+  patch_size: 2
+  dim: 768
+  depth: 18
+  num_heads: 16
+  memory_layers: [6, 12]
+  memory_dim: 512
+  fm_sigma: 0.01
+  sample_steps: 10
+  # K 包含受监督的末步，期望为 3 步，12 步对应未来 60 分钟。
+  rollout_mode: stochastic
+  rollout_steps: [1, 2, 3, 4, 6, 9, 12]
+  rollout_probs: [0.40, 0.20, 0.15, 0.10, 0.05, 0.05, 0.05]
+  rollout_supervision: final_only
+  rollout_stop_gradient: true
+  fourier_ap_weight: 0.0
+  learning_rate: 0.00001
+  weight_decay: 0.0001
+  use_ema: true
+  ema_decay: 0.999
+  vae_checkpoint_path: /workspace/share/code/precipitation/chaosbench_precipitation_nowcasting/checkpoints/flowcast/ae_early_stopping_model.pt
+
+data_args:
+  zarr_root: /workspace/data/sevir/sevir-data-zarr
+  latent_store: vil_latent
+  event_timestamps_path: ../assets/sevir/event_timestamps.json
+  vil_missing_path: ../assets/sevir/event_vil_missing.json
+  latent_stats_path: ../assets/sevir/flowcast_latent_stats.json
+  vil_missing_threshold: 0.01
+  event_type: [storm, random]
+  date_train_before: '2019-01-01'
+  date_val_before: '2019-06-01'
+  in_frames: 13
+  out_frames: 1
+  stride:
+    storm: 4
+    random: 12
+
+train_args:
+  seed: 42
+  resume_from_checkpoint: ../checkpoints/met_sevir_768_stochastic_rollout/epoch_050.ckpt
+  output_dir: ../runs/met_sevir_768_rollout_resume100_h100_2gpu
+  batch_size: 26  # 每卡单次前向上限，实际批次由 WindowBatches 切分
+  num_workers: 8
+  accelerator: gpu
+  devices: 2
+  precision: bf16-mixed
+  max_epochs: 100
+  effective_batch: 408  # 每次更新共 16 个微批，两卡各累积 8 次，尾批 307
+  patience: 100  # 继承历史最佳值和等待计数，延长早停耐心值
+  checkpoint_interval: 2
+  milestones: [55, 60, 65, 70, 75, 80, 85, 90, 95, 100]
+  gradient_clip_val: 1.0
+
+eval_args:
+  output_dir: ../outputs/met_sevir_768_rollout_resume100_h100_2gpu/val
+  device: auto
+  split: val
+  rollout: 12
+  members: 4
+  steps: 10
+  batch_size: 1
+  num_workers: 0
+  ae_chunk_size: 2
+  seed: 42

@@ -22,11 +22,17 @@ from met_lfm.model import MeTLFM
 
 WORLDS = (2, 4, 6, 8)
 N_TRAIN, N_VAL, PARAMS = 51447, 13710, 133974288
+PARAMS_BY_HISTORY = {13: PARAMS, 6: PARAMS - 7 * 768}  # one frame embedding per input
 N_TRAIN_12 = 46411
+N_VAL_12 = 12620
 BATCH, EFFECTIVE = 26, 408
 
 
-def shard_count(world):
+def shard_count(world, batch_size=BATCH):
+    if batch_size == 34 and world == 2:
+        return 12
+    if batch_size != BATCH:
+        raise ValueError("Only the two-GPU rollout supports a 34-window microbatch")
     return 18 if world == 6 else 16
 
 
@@ -45,30 +51,30 @@ def process_vram_mib(pid, uuid):
     return None
 
 
-def accumulation(world):
-    if world not in WORLDS or shard_count(world) % world:
+def accumulation(world, batch_size=BATCH):
+    if world not in WORLDS or shard_count(world, batch_size) % world:
         raise ValueError(f"Unsupported world size {world}")
-    return shard_count(world) // world
+    return shard_count(world, batch_size) // world
 
 
 class WindowBatches(BatchSampler):
     """Shuffle once per epoch. Assign each of the logical microbatches to exactly one rank."""
-    def __init__(self, dataset, rank, world, seed, shuffle):
-        accumulation(world)
+    def __init__(self, dataset, rank, world, seed, shuffle, batch_size=BATCH):
+        accumulation(world, batch_size)
         if not 0 <= rank < world:
             raise ValueError("Rank is outside the process group")
         # Lightning calls sampler.set_epoch on the wrapped sampler.
         order = DistributedSampler(dataset, num_replicas=1, rank=0, seed=seed, shuffle=shuffle)
-        super().__init__(order, BATCH, False)
+        super().__init__(order, batch_size, False)
         self.rank, self.world = rank, world
-        self.shards = shard_count(world)
+        self.shards = shard_count(world, batch_size)
         self.count = len(dataset)
         self.groups = math.ceil(self.count / EFFECTIVE)
         if self.count == 0 or 0 < self.count % EFFECTIVE < self.shards:
             raise ValueError("Tail must contain at least one sample per microbatch")
 
     def __len__(self):
-        return self.groups * accumulation(self.world)
+        return self.groups * (self.shards // self.world)
 
     def __iter__(self):
         indices = list(self.sampler)
@@ -81,6 +87,8 @@ class WindowBatches(BatchSampler):
 
 
 class PlanMeT(MeTLFM):
+    n_val_rollout = 0
+
     def _batch_seed(self, batch_idx, validation):
         # Seed by logical shard, not by host. Six GPUs use a different shard layout.
         epoch = 0 if validation else self.current_epoch + 1
@@ -95,6 +103,8 @@ class PlanMeT(MeTLFM):
 
     def on_validation_epoch_start(self):
         self.va_stats = torch.zeros(2, dtype=torch.float64, device=self.device)
+        if self.n_val_rollout:
+            self.roll_stats = torch.zeros(13, dtype=torch.float64, device=self.device)
 
     def _log_stats(self, name, stats, expected):
         # Reduce weighted sums and counts separately. An integer rank-mean of
@@ -114,6 +124,17 @@ class PlanMeT(MeTLFM):
 
     def on_validation_epoch_end(self):
         self._log_stats("val_loss", self.va_stats, self.n_val)
+        if self.n_val_rollout:
+            totals = self.trainer.strategy.reduce(self.roll_stats, reduce_op="sum")
+            if int(totals[-1]) != self.n_val_rollout:
+                raise RuntimeError("Incomplete 12-step validation")
+            leads = totals[:-1] / totals[-1]
+            if not torch.isfinite(leads).all():
+                raise ValueError("Non-finite validation velocity loss")
+            self.rollout_scores = leads.tolist()
+            scores = {f"val_vpred_step_{k:02d}": v.float() for k, v in enumerate(leads, 1)}
+            scores["val_rollout_mse"] = leads.mean().float()
+            self.log_dict(scores, on_step=False, on_epoch=True, batch_size=1, sync_dist=True)
 
     def training_step(self, batch, batch_idx):
         self._batch_seed(batch_idx, False)
@@ -125,10 +146,31 @@ class PlanMeT(MeTLFM):
         # for unequal batches, including the final partial group.
         update = batch_idx // self.trainer.accumulate_grad_batches
         actual = min(EFFECTIVE, self.n_train - update * EFFECTIVE)
-        return loss * (n * shard_count(self.trainer.world_size) / actual)
+        return loss * (n * self.trainer.accumulate_grad_batches * self.trainer.world_size / actual)
 
-    def validation_step(self, batch, batch_idx):
+    @torch.no_grad()
+    def rollout_vpred(self, history, future):
+        """Score each true target, rolling history forward only with independent EMA samples."""
+        losses = []
+        for k in range(12):
+            # Reuse the six-frame encoding for the FM score and all Euler evaluations.
+            prefix = self.ema.encode_history(history)
+            def velocity(_, x, t):
+                return self.ema.predict_velocity(x, t, prefix)
+            loss, _, _ = self._flow_step(history, future[:, k], velocity)
+            losses.append(loss)
+            if k < 11:
+                generated = self._euler(self.ema, prefix, torch.randn_like(history[:, -1]), self.sample_steps)
+                history = torch.cat((history[:, 1:], generated[:, None]), dim=1)
+        return torch.stack(losses)
+
+    def validation_step(self, batch, batch_idx, dataloader_idx=0):
         self._batch_seed(batch_idx, True)
+        if dataloader_idx == 1:
+            losses = self.rollout_vpred(*batch)
+            self.roll_stats[:-1].add_(losses.double(), alpha=len(batch[0]))
+            self.roll_stats[-1].add_(len(batch[0]))
+            return
         loss = self._flow_loss(batch, self.ema)
         self.va_stats[0].add_(loss.detach().double(), alpha=len(batch[0]))
         self.va_stats[1].add_(len(batch[0]))
@@ -145,10 +187,29 @@ def targets(epoch, improved, stopping, cfg):
     return names
 
 
-def check_state(path, signature, epoch=None, scan=False):
+def check_state(path, signature, epoch=None, scan=False, *, extend=False):
     # Full optimizer deserialization requires a trusted, locally owned run directory.
     ck = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
     meta = ck["h20"]
+    if extend:
+        # The source has a 50-epoch schedule and was initialized from a single-step EMA.
+        saved = meta["signature"]
+        signature = dict(signature, max_epochs=50, patience=50, milestones=list(range(5, 51, 5)),
+                         warm_start_checkpoint=saved["warm_start_checkpoint"])
+        del signature["resume_from_checkpoint"]
+        # Only the legacy 13-frame run was transferred between servers.
+        if signature["data"]["in_frames"] == 13:
+            signature["model"] = dict(signature["model"], vae_checkpoint_path=saved["model"]["vae_checkpoint_path"])
+            signature["data"] = dict(signature["data"])
+            for key in ("zarr_root", "event_timestamps_path", "vil_missing_path", "latent_stats_path"):
+                signature["data"][key] = saved["data"][key]
+        model = signature["model"]
+        groups = ck["optimizer_states"][0]["param_groups"]
+        if (meta["reason"] != "max_epochs" or meta["step"] != 5700 or not groups
+                or len(ck["optimizer_states"]) != 1 or ck.get("lr_schedulers")
+                or any(g["lr"] != model["learning_rate"] or g["weight_decay"] != model["weight_decay"]
+                       for g in groups)):
+            raise RuntimeError("Expected a completed MeT rollout at step 5700 with the original AdamW settings")
     if meta["signature"] != signature or (epoch is not None and meta["epoch"] != epoch):
         raise RuntimeError(f"Checkpoint signature/epoch mismatch: {path}")
     step = meta["epoch"] * math.ceil(signature["train"] / EFFECTIVE)
@@ -183,7 +244,7 @@ def check_state(path, signature, epoch=None, scan=False):
 def publish(path, destinations, signature, epoch):
     """Publish only after readback. Keep any old destination until atomic replace."""
     check_state(path, signature, epoch, scan=True)
-    with path.open("rb") as f:
+    with path.open("r+b") as f:
         os.fsync(f.fileno())
     # Each name is an independent file. Update last only after the other saves succeed.
     for name in sorted(destinations, key=lambda x: x == "last.ckpt"):
@@ -196,19 +257,20 @@ def publish(path, destinations, signature, epoch):
         else:
             tmp = path.with_name(path.name + ".copy")
             shutil.copyfile(path, tmp)
-            with tmp.open("rb") as f:
+            with tmp.open("r+b") as f:
                 os.fsync(f.fileno())
             check_state(tmp, signature, epoch, scan=True)
             os.replace(tmp, dst)
-    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    if os.name == "posix":
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
     path.unlink(missing_ok=True)
 
 
-def latest(out, signature):
+def latest(out, signature, *, scan_source=False):
     root = out / "checkpoints"
     options = []
     for name in ["last.ckpt", "best.ckpt"] + [f"epoch_{e:03d}.ckpt" for e in signature["milestones"]]:
@@ -234,6 +296,16 @@ def latest(out, signature):
         if meta["epoch"] >= signature["max_epochs"]:
             raise RuntimeError("No remaining Swin training epochs")
         return path, dict(meta, reason="swin_resume")
+    if not options and signature.get("resume_from_checkpoint"):
+        # The source is read-only. Never fall back to warm start or redo a saved continuation.
+        events = out / "events.jsonl"
+        if events.exists():
+            with events.open() as f:
+                if any(r.get("saved") for r in map(json.loads, f) if r["event"] == "epoch"):
+                    raise RuntimeError("Missing continuation checkpoints")
+        path = Path(signature["resume_from_checkpoint"])
+        meta = check_state(path, signature, epoch=50, scan=scan_source, extend=True)
+        return path, dict(meta, reason="extend_50_to_100")
     if not options:
         return None, None
     _, path, meta = max(options, key=lambda item: item[0])
@@ -282,6 +354,16 @@ class Storage(Checkpoint):
                                       wait_count=self.early.wait_count, best_val=float(self.early.best_score),
                                       lr=opt.param_groups[0]["lr"], weight_decay=opt.param_groups[0]["weight_decay"],
                                       drop_path_rate=drop))
+        if self.cfg.get("resume_from_checkpoint"):
+            # Lightning also restores the old patience. Keep wait_count and best_score.
+            self.early.patience = self.cfg["patience"]
+            opt = trainer.optimizers[0]
+            steps = math.ceil(self.signature["train"] / EFFECTIVE)
+            if (trainer.current_epoch < 50 or trainer.global_step != trainer.current_epoch * steps
+                    or not opt.state or any(int(s["step"]) != trainer.global_step for s in opt.state.values())
+                    or any(g["lr"] != pl_module.learning_rate or g["weight_decay"] != pl_module.weight_decay
+                           for g in opt.param_groups)):
+                raise RuntimeError("Rollout training progress or AdamW was not fully restored")
         if trainer.is_global_zero:
             record(self.out, dict(event="start", next_epoch=trainer.current_epoch + 1,
                 global_step=trainer.global_step, wait_count=self.early.wait_count,
@@ -316,7 +398,8 @@ class Storage(Checkpoint):
 
     def on_validation_batch_end(self, trainer, pl_module, outputs, batch, batch_idx, dataloader_idx=0):
         if trainer.is_global_zero and (batch_idx+1) % 25 == 0:
-            record(self.out,dict(event="validating",batch=batch_idx+1,elapsed=round(time.monotonic()-self.val_start,2)))
+            record(self.out,dict(event="validating_rollout" if dataloader_idx else "validating",
+                                 batch=batch_idx+1,elapsed=round(time.monotonic()-self.val_start,2)))
 
     def on_train_epoch_end(self, trainer, pl_module):
         epoch = trainer.current_epoch + 1
@@ -368,6 +451,8 @@ class Storage(Checkpoint):
             wall = time.monotonic() - self.t0
             record(self.out, dict(event="epoch", epoch=epoch, global_step=trainer.global_step,
                    train_loss=train, val_loss=val, best_val=self.meta["best_val"],
+                   **(dict(monitor="val_rollout_mse", val_rollout_mse=float(metrics["val_rollout_mse"]),
+                           val_vpred_by_step=pl_module.rollout_scores) if pl_module.n_val_rollout else {}),
                    wait_count=self.early.wait_count, world=trainer.world_size,
                    train_s=round(self.val_start-self.t0, 3), val_s=round(end-self.val_start, 3),
                    wall_s=round(wall, 3), gpu_hours=round(wall*trainer.world_size/3600, 6)
@@ -380,8 +465,11 @@ def signature_for(cfg, params, ntrain, nval):
     t = cfg["train_args"]
     return dict(schema=1, params=params, train=ntrain, val=nval,
                 model=cfg["model_args"], data=cfg["data_args"],
+                **({"monitor_metric": t["monitor_metric"], "val_rollout": N_VAL_12}
+                   if t.get("monitor_metric") == "val_rollout_mse" else {}),
                 **({"swin_resume_checkpoint": t["swin_resume_checkpoint"]} if t.get("swin_resume_checkpoint") else {}),
                 **({"warm_start_checkpoint": t["warm_start_checkpoint"]} if t.get("warm_start_checkpoint") else {}),
+                **({"resume_from_checkpoint": t["resume_from_checkpoint"]} if t.get("resume_from_checkpoint") else {}),
                 **{k:t[k] for k in ("seed", "batch_size", "effective_batch", "precision", "gradient_clip_val",
                                     "max_epochs", "patience", "milestones", "checkpoint_interval")})
 
@@ -393,6 +481,29 @@ def production_config(path):
                     effective_batch=EFFECTIVE, checkpoint_interval=2, precision="bf16-mixed", accelerator="gpu")
     model = cfg["model_args"]
     steps, _ = rollout_schedule(model)
+    data = cfg["data_args"]
+    history = data["in_frames"]
+    if history not in PARAMS_BY_HISTORY or data.get("window_start_offset", 0) != 13 - history:
+        raise ValueError("Expected forecast origins aligned with the 13-frame baseline")
+    if history == 6 and steps:
+        if (model.get("window_size") != 8 or model.get("shift_size") != 4
+                or t.get("swin_resume_checkpoint") or t.get("monitor_metric") != "val_rollout_mse"):
+            raise ValueError("Six-frame rollout requires fixed windows and 12-step validation")
+        if t.get("resume_from_checkpoint"):
+            source = Path(t["resume_from_checkpoint"])
+            if (source.name != "epoch_050.ckpt" or source.parent == Path(t["output_dir"]) / "checkpoints"
+                    or model.get("drop_path_rate") != 0.2):
+                raise ValueError("Resume the six-frame rollout from epoch_050.ckpt into a separate run")
+            required.update(devices=2, batch_size=34)
+        else:
+            if Path(t.get("warm_start_checkpoint", "")).name != "best.ckpt" or t["batch_size"] not in (26, 34):
+                raise ValueError("Six-frame rollout requires best.ckpt and batch size 26 or 34")
+            required.update(devices=2, batch_size=t["batch_size"])
+    elif t.get("monitor_metric", "val_loss") != "val_loss":
+        raise ValueError("Rollout MSE selection requires six-frame fine-tuning")
+    elif history == 6 and (t.get("swin_resume_checkpoint") or t.get("warm_start_checkpoint")
+                           or t.get("resume_from_checkpoint") or data["out_frames"] != 1):
+        raise ValueError("The six-frame experiment starts from scratch or its own checkpoints")
     if t.get("swin_resume_checkpoint"):
         if not Path(t["swin_resume_checkpoint"]).is_absolute():
             raise ValueError("swin_resume_checkpoint requires an absolute path")
@@ -401,7 +512,14 @@ def production_config(path):
                 or model.get("weight_decay") != 0.01 or model.get("drop_path_rate") != 0.2
                 or model["learning_rate"] != 1e-4):
             raise ValueError("Unexpected Swin continuation plan")
-    if steps:
+    if t.get("resume_from_checkpoint"):
+        required.update(max_epochs=100, patience=100, milestones=list(range(55, 101, 5)), devices=2)
+        expected_adamw = (5e-5, 0.01) if history == 6 else (1e-5, 1e-4)
+        if (not steps or steps[-1] != 12 or t.get("warm_start_checkpoint")
+                or (model["learning_rate"], model["weight_decay"]) != expected_adamw
+                or cfg["data_args"]["out_frames"] != 1):
+            raise ValueError("Expected a rollout continuation without a baseline warm start")
+    elif steps:
         required.update(max_epochs=50, patience=50, milestones=list(range(5, 51, 5)))
         if steps[-1] != 12 or not t.get("warm_start_checkpoint") or cfg["data_args"]["out_frames"] != 1:
             raise ValueError("Expected a 12-lead MeT fine-tuning plan with a baseline checkpoint.")
@@ -420,29 +538,52 @@ def datasets(cfg):
     return train, val
 
 
+def rollout_dataset(cfg):
+    ds = build_dataset(cfg["data_args"], "val", latents=True, forecast_frames=12)
+    if len(ds) != N_VAL_12:
+        raise ValueError("SEVIR 12-step validation split changed")
+    return ds
+
+
+def expected_params(cfg):
+    count = PARAMS_BY_HISTORY[cfg["data_args"]["in_frames"]]
+    if cfg["model_args"].get("motion_aware_gru"):
+        # Two independent offset heads (1x1, 3x3) and spatial gates (1x1).
+        count += 2 * ((768 + 512 + 1) * 64 + (64 * 3 * 3 + 1) * 2 + (768 + 2 * 512 + 1))
+    return count
+
+
 def preflight(cfg):
     train, val = datasets(cfg)
+    rollout = cfg["train_args"].get("monitor_metric") == "val_rollout_mse"
     with torch.device("meta"):
         model = PlanMeT(cfg["model_args"], cfg["data_args"])
     params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    if params != PARAMS:
+    if params != expected_params(cfg):
         raise ValueError(f"Parameter count {params}")
-    if not Path(cfg["model_args"]["vae_checkpoint_path"]).is_file():
+    # The transferred run uses only precomputed latents. The AE is needed for pixel evaluation.
+    if (not cfg["train_args"].get("resume_from_checkpoint")
+            and not Path(cfg["model_args"]["vae_checkpoint_path"]).is_file()):
         raise FileNotFoundError("Missing FlowCast AE")
     train_frames = model.rollout_steps[-1] if model.rollout_steps else (2 if model.rollout_weight else 1)
-    for ds, frames in ((train, train_frames), (val, 1)):
+    checks = [(train, train_frames), (val, 1)]
+    if rollout:
+        checks.append((rollout_dataset(cfg), 12))
+    for ds, frames in checks:
         for i in (0, len(ds)//2, len(ds)-1):
             x, y = (torch.from_numpy(a) for a in ds[i])
-            assert x.shape == (13,4,48,48) and y.shape == (frames,4,48,48)
+            assert x.shape == (model.in_frames,4,48,48) and y.shape == (frames,4,48,48)
             assert torch.isfinite(x).all() and torch.isfinite(y).all()
     out = Path(cfg["train_args"]["output_dir"])
     out.parent.mkdir(parents=True, exist_ok=True)
     sig = signature_for(cfg, params, len(train), len(val))
-    resume, meta = latest(out, sig)
+    resume, meta = latest(out, sig, scan_source=True)
     if resume is None and model.rollout_steps and not Path(cfg["train_args"]["warm_start_checkpoint"]).is_file():
         raise FileNotFoundError(cfg["train_args"]["warm_start_checkpoint"])
-    print(json.dumps(dict(params=params, train=len(train), val=len(val),
-                     accumulations={w:accumulation(w) for w in WORLDS},
+    print(json.dumps(dict(params=params, train=len(train), val=len(val), in_frames=model.in_frames,
+                     accumulations={w:accumulation(w, cfg["train_args"]["batch_size"])
+                                    for w in ((2,) if rollout else WORLDS)},
+                     **({"val_rollout": N_VAL_12, "monitor": "val_rollout_mse"} if rollout else {}),
                      steps_per_epoch=math.ceil(len(train)/EFFECTIVE),
                      tail=len(train)%EFFECTIVE, next_epoch=(meta["epoch"]+1 if meta else 1),
                      resume=str(resume) if resume else None, output=str(out),
@@ -459,9 +600,16 @@ def run(cfg, world, rank, mode, out, pause_epoch=None):
         if os.environ.get("CUDA_VISIBLE_DEVICES") != "" or torch.cuda.is_available():
             raise RuntimeError("CPU tests require hidden GPUs")
         # Keep the original token grid for window tests. The global CPU smoke uses only 3x3.
-        patch_size = cfg["model_args"]["patch_size"] if cfg["model_args"].get("window_size") else 16
-        cfg["model_args"].update(dim=16, num_heads=2, depth=2, memory_layers=[1],
-                                 patch_size=patch_size, memory_dim=8)
+        model_args = cfg["model_args"]
+        window = model_args.get("window_size")
+        model_args.update(dim=16, num_heads=2, memory_dim=8)
+        if model_args.get("motion_aware_gru"):
+            model_args.update(depth=6, memory_layers=[2, 4])
+        elif isinstance(window, list):
+            # Keep one W-MSA / SW-MSA pair per stage for progressive CPU tests.
+            model_args.update(depth=2 * len(window), memory_layers=list(range(2, 2 * len(window), 2)))
+        else:
+            model_args.update(depth=2, memory_layers=[1], patch_size=model_args["patch_size"] if window else 16)
         t.update(precision="32-true", num_workers=0, accelerator="cpu", milestones=[2,4,6])
     else:
         if torch.cuda.device_count() != world:
@@ -481,7 +629,7 @@ def run(cfg, world, rank, mode, out, pause_epoch=None):
     model.base_seed = t["seed"]
     model.n_train, model.n_val = len(train), len(val)
     params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    if not cpu and params != PARAMS:
+    if not cpu and params != expected_params(cfg):
         raise ValueError("Expected 134M architecture")
     sig = signature_for(cfg, params, len(train), len(val))
     (out / "checkpoints").mkdir(parents=True, exist_ok=True)
@@ -499,11 +647,20 @@ def run(cfg, world, rank, mode, out, pause_epoch=None):
         model.load_baseline_ema(t["warm_start_checkpoint"], out)
 
     def loader(dataset, training):
-        sampler = WindowBatches(dataset, rank, world, t["seed"], training)
+        # Preserve the single-step validation batches and their per-batch RNG across BS trials.
+        sampler = WindowBatches(dataset, rank, world, t["seed"], training, t["batch_size"] if training else BATCH)
         return DataLoader(dataset, batch_sampler=sampler, num_workers=t["num_workers"],
                           pin_memory=not cpu, persistent_workers=t["num_workers"] > 0)
 
-    early = EarlyStopping(monitor="val_loss", mode="min", min_delta=0, patience=t["patience"],
+    monitor = t.get("monitor_metric", "val_loss")
+    val_loaders = loader(val, False)
+    if monitor == "val_rollout_mse":
+        rollout_val = rollout_dataset(cfg)
+        if mode != "train":
+            rollout_val = Subset(rollout_val, range(42))
+        model.n_val_rollout = len(rollout_val)
+        val_loaders = [val_loaders, loader(rollout_val, False)]
+    early = EarlyStopping(monitor=monitor, mode="min", min_delta=0, patience=t["patience"],
                           check_on_train_epoch_end=True, check_finite=True)
     storage = Storage(out, t, sig, early, pause_epoch, probe=mode == "probe")
     logger = CSVLogger(str(out), name="logs", version=os.environ.get("H20_SEGMENT", os.environ.get("TORCHELASTIC_RUN_ID")))
@@ -511,11 +668,11 @@ def run(cfg, world, rank, mode, out, pause_epoch=None):
                            timeout=timedelta(minutes=20), find_unused_parameters=False)
     trainer = pl.Trainer(accelerator=t["accelerator"], devices=world, strategy=strategy,
                          precision=t["precision"], gradient_clip_val=t["gradient_clip_val"],
-                         max_epochs=t["max_epochs"], accumulate_grad_batches=accumulation(world),
+                         max_epochs=t["max_epochs"], accumulate_grad_batches=accumulation(world, t["batch_size"]),
                          default_root_dir=str(out), enable_progress_bar=False, num_sanity_val_steps=0,
                          enable_model_summary=False, check_val_every_n_epoch=1, log_every_n_steps=1,
                          use_distributed_sampler=False, callbacks=[early, storage], logger=logger)
-    trainer.fit(model, loader(train, True), loader(val, False), ckpt_path=str(resume) if resume else None,
+    trainer.fit(model, loader(train, True), val_loaders, ckpt_path=str(resume) if resume else None,
                 weights_only=False)
 
 
@@ -533,6 +690,10 @@ def main():
         preflight(cfg)
         return
     world, rank = int(os.environ["WORLD_SIZE"]), int(os.environ["LOCAL_RANK"])
+    if cfg["train_args"].get("monitor_metric") == "val_rollout_mse" and world != 2:
+        parser.error("Six-frame rollout requires two GPUs")
+    if cfg["train_args"].get("resume_from_checkpoint") and (args.mode != "train" or world != 2):
+        parser.error("The 50-to-100 rollout continuation requires a two-GPU training job")
     if int(os.environ["LOCAL_WORLD_SIZE"]) != world:
         parser.error("Single-node execution required")
     accumulation(world)

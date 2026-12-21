@@ -1,0 +1,96 @@
+# 在 MeT 仓库根目录提交本文件。训练 100 轮，按 EMA 的单步 val_loss 保存最优权重。
+# kubectl create -f configs/k8s_looped_dit_sevir_6m_k4_1gpu.yaml
+# kubectl -n qihou-namespace logs -f job/train-looped-dit-sevir-6m-k4-1gpu
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: train-looped-dit-sevir-6m-k4-1gpu
+  namespace: qihou-namespace
+  labels:
+    bingokube.bingosoft.net/tenant: bkt8wg83
+    job-name: train-looped-dit-sevir-6m-k4-1gpu
+spec:
+  backoffLimit: 0
+  completionMode: NonIndexed
+  completions: 1
+  parallelism: 1
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      annotations:
+        bingokube-nvs.bingosoft.net/networkInterfaces: '{"networkInterface":[{"virtualNetworkId":"vn-57d96496","isDefaultGateway":true}]}'
+        bingomatrix.bingosoft.net/ai-device-type: container0:Device
+        bingomatrix.bingosoft.net/isRDMAHostModel: "true"
+        bingomatrix.bingosoft.net/vgpu-model-to-use: '[NVIDIA H100 80GB HBM3]'
+        bingomatrix.bingosoft.net/vgpu-type: full
+      labels:
+        bingokube.bingosoft.net/vnId-vn-57d96496: ""
+        job-name: train-looped-dit-sevir-6m-k4-1gpu
+    spec:
+      containers:
+      - name: container0
+        image: registry.bingosoft.net/pytorch/pytorch:2.11.0-cuda12.8-mamba3-scipy-mpl
+        imagePullPolicy: IfNotPresent
+        command: ["/bin/bash", "-c"]
+        workingDir: /workspace/share/code/precipitation/chaosbench_precipitation_met
+        env:
+        - name: PYTORCH_CUDA_ALLOC_CONF
+          value: expandable_segments:True
+        - name: PYTHONUNBUFFERED
+          value: "1"
+        - name: OMP_NUM_THREADS
+          value: "1"
+        - name: BLOSC_NTHREADS
+          value: "1"
+        args:
+        - |
+          set -euo pipefail
+          run_dir=runs/looped_dit_sevir_6m_k4_h100
+          mkdir -p "$run_dir"
+          python -u "$0" "$@" 2>&1 | tee -a "$run_dir/console.log"
+        - train.py
+        - --config
+        - configs/looped_dit_sevir_6m_k4_h100.yaml
+        # 中断恢复时，确认是同一配置和输出目录，再取消下方两行的注释。
+        # - --resume-from-checkpoint
+        # - runs/looped_dit_sevir_6m_k4_h100/checkpoints/last.ckpt
+        resources:
+          limits:
+            cpu: "16"
+            memory: 128Gi
+            nvidia.com/vgpu: "1"
+            nvidia.com/vgpu-cores: "100"
+            nvidia.com/vgpu-mem: "81089"
+          requests:
+            cpu: "16"
+            memory: 128Gi
+            nvidia.com/vgpu: "1"
+            nvidia.com/vgpu-cores: "100"
+            nvidia.com/vgpu-mem: "81089"
+        volumeMounts:
+        - mountPath: /workspace
+          name: pvc-sqptxi
+        - mountPath: /workspace/data
+          name: hostpath-ciftfn
+        - mountPath: /workspace/tmp
+          name: hostpath-nmenbf
+        - mountPath: /dev/shm
+          name: shm-p8vsuj
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 30
+      volumes:
+      - name: pvc-sqptxi
+        persistentVolumeClaim:
+          claimName: panqy
+      - name: hostpath-ciftfn
+        hostPath:
+          path: /share/data
+          type: ""
+      - name: hostpath-nmenbf
+        hostPath:
+          path: /share/tmp
+          type: ""
+      - name: shm-p8vsuj
+        emptyDir:
+          medium: Memory
+          sizeLimit: 64Gi

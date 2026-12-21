@@ -1,0 +1,106 @@
+# 13→12 基线。使用本组最佳 checkpoint 续训至总计 300 轮。
+# kubectl create -f configs/k8s_looped_dit_sevir_6m_k4_seq12_1gpu.yaml
+# kubectl -n qihou-namespace logs -f job/train-looped-dit-sevir-6m-k4-seq12-1gpu-r300
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: train-looped-dit-sevir-6m-k4-seq12-1gpu-r300
+  namespace: qihou-namespace
+  labels:
+    bingokube.bingosoft.net/tenant: bkt8wg83
+    job-name: train-looped-dit-sevir-6m-k4-seq12-1gpu-r300
+spec:
+  backoffLimit: 0
+  completionMode: NonIndexed
+  completions: 1
+  parallelism: 1
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      annotations:
+        bingokube-nvs.bingosoft.net/networkInterfaces: '{"networkInterface":[{"virtualNetworkId":"vn-57d96496","isDefaultGateway":true}]}'
+        bingomatrix.bingosoft.net/ai-device-type: container0:Device
+        bingomatrix.bingosoft.net/isRDMAHostModel: "true"
+        bingomatrix.bingosoft.net/vgpu-model-to-use: '[NVIDIA H100 80GB HBM3]'
+        bingomatrix.bingosoft.net/vgpu-type: full
+      labels:
+        bingokube.bingosoft.net/vnId-vn-57d96496: ""
+        job-name: train-looped-dit-sevir-6m-k4-seq12-1gpu-r300
+    spec:
+      containers:
+      - name: container0
+        image: registry.bingosoft.net/pytorch/pytorch:2.11.0-cuda12.8-mamba3-scipy-mpl
+        imagePullPolicy: IfNotPresent
+        command: ["/bin/bash", "-c"]
+        workingDir: /workspace/share/code/precipitation/chaosbench_precipitation_met
+        env:
+        - name: PYTORCH_CUDA_ALLOC_CONF
+          value: expandable_segments:True
+        - name: PYTHONUNBUFFERED
+          value: "1"
+        - name: OMP_NUM_THREADS
+          value: "1"
+        - name: BLOSC_NTHREADS
+          value: "1"
+        args:
+        - |
+          set -euo pipefail
+          run_dir=runs/looped_dit_sevir_6m_k4_seq12_h100
+          # ModelCheckpoint 只保留一个 val_loss 最低的带编号文件，排除 last.ckpt。
+          best=("$run_dir"/checkpoints/[0-9]*-*-*.ckpt)
+          if (( ${#best[@]} != 1 )) || [[ ! -f "${best[0]}" || ! -s "${best[0]}" ]]; then
+            echo "Expected exactly one nonempty best checkpoint in $run_dir/checkpoints" >&2
+            exit 1
+          fi
+          {
+            # Lightning 会保留恢复源。使用副本，让顶层继续只保留一个最佳权重。
+            resume_dir="$run_dir/checkpoints/resume"
+            mkdir -p "$resume_dir"
+            cp "${best[0]}" "$resume_dir/"
+            resume="$resume_dir/${best[0]##*/}"
+            echo "Resuming from $resume"
+            python -u "$0" "$@" --resume-from-checkpoint "$resume"
+          } 2>&1 | tee -a "$run_dir/console.log"
+        - train.py
+        - --config
+        - configs/looped_dit_sevir_6m_k4_seq12_h100.yaml
+        resources:
+          limits:
+            cpu: "16"
+            memory: 128Gi
+            nvidia.com/vgpu: "1"
+            nvidia.com/vgpu-cores: "100"
+            nvidia.com/vgpu-mem: "81089"
+          requests:
+            cpu: "16"
+            memory: 128Gi
+            nvidia.com/vgpu: "1"
+            nvidia.com/vgpu-cores: "100"
+            nvidia.com/vgpu-mem: "81089"
+        volumeMounts:
+        - mountPath: /workspace
+          name: pvc-sqptxi
+        - mountPath: /workspace/data
+          name: hostpath-ciftfn
+        - mountPath: /workspace/tmp
+          name: hostpath-nmenbf
+        - mountPath: /dev/shm
+          name: shm-p8vsuj
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 30
+      volumes:
+      - name: pvc-sqptxi
+        persistentVolumeClaim:
+          claimName: panqy
+      - name: hostpath-ciftfn
+        hostPath:
+          path: /share/data
+          type: ""
+      - name: hostpath-nmenbf
+        hostPath:
+          path: /share/tmp
+          type: ""
+      - name: shm-p8vsuj
+        emptyDir:
+          medium: Memory
+          sizeLimit: 64Gi

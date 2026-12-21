@@ -1,0 +1,74 @@
+# 6 帧 Pure Swin-MeT，第 51–100 轮。首次从第 50 轮完整断点续训，中断后优先恢复新目录。
+model_args:
+  latent_size: 48
+  patch_size: 2
+  # 24×24 token 网格，奇数层 W-MSA，偶数层 SW-MSA。全部 18 层使用窗口注意力。
+  window_size: 8
+  shift_size: 4
+  dim: 768
+  depth: 18
+  num_heads: 16
+  memory_layers: [6, 12]
+  memory_dim: 512
+  fm_sigma: 0.01
+  sample_steps: 10
+  # 每微批抽一个 K，前 K-1 帧无梯度生成，只监督第 K 帧的流速度。
+  rollout_mode: stochastic
+  rollout_steps: [1, 2, 3, 4, 6, 9, 12]
+  rollout_probs: [0.40, 0.20, 0.15, 0.10, 0.05, 0.05, 0.05]
+  rollout_supervision: final_only
+  rollout_stop_gradient: true
+  learning_rate: 0.00005
+  weight_decay: 0.01
+  drop_path_rate: 0.2
+  use_ema: true
+  ema_decay: 0.999
+  vae_checkpoint_path: /workspace/share/code/precipitation/chaosbench_precipitation_nowcasting/checkpoints/flowcast/ae_early_stopping_model.pt
+
+data_args:
+  zarr_root: /workspace/data/sevir/sevir-data-zarr
+  latent_store: vil_latent
+  event_timestamps_path: ../assets/sevir/event_timestamps.json
+  vil_missing_path: ../assets/sevir/event_vil_missing.json
+  latent_stats_path: ../assets/sevir/flowcast_latent_stats.json
+  vil_missing_threshold: 0.01
+  event_type: [storm, random]
+  date_train_before: '2019-01-01'
+  date_val_before: '2019-06-01'
+  in_frames: 6
+  window_start_offset: 7  # 使用原 13 帧窗口的最后 6 帧，保持训练、验证、测试的目标时刻一致
+  out_frames: 1
+  stride:
+    storm: 4
+    random: 12
+
+train_args:
+  seed: 42
+  resume_from_checkpoint: ../runs/met_sevir_768_swin_in6_rollout_h100_2gpu/checkpoints/epoch_050.ckpt
+  output_dir: ../runs/met_sevir_768_swin_in6_rollout_resume100_h100_2gpu
+  batch_size: 34  # 正式微调每卡 34 个窗口，双卡各累积 6 次，完整更新共 408 个窗口
+  effective_batch: 408
+  num_workers: 8
+  accelerator: gpu
+  devices: 2
+  precision: bf16-mixed
+  # 全量 12 步 EMA V-pred MSE 的均值越低越好，另记原口径单步 val_loss 和逐时效 MSE。
+  monitor_metric: val_rollout_mse
+  max_epochs: 100
+  patience: 100
+  checkpoint_interval: 2
+  milestones: [55, 60, 65, 70, 75, 80, 85, 90, 95, 100]
+  gradient_clip_val: 1.0
+
+# 像素指标仅由独立的 eval.py 计算。
+eval_args:
+  output_dir: /workspace/share/code/precipitation/chaosbench_precipitation_met/outputs/met_sevir_768_swin_in6_rollout_resume100_h100_2gpu
+  device: auto
+  split: test
+  rollout: 12
+  members: 4
+  steps: 10
+  batch_size: 1
+  num_workers: 0
+  ae_chunk_size: 2
+  seed: 42

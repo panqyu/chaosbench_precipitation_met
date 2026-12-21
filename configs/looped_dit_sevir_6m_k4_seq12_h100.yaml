@@ -1,0 +1,59 @@
+# SEVIR 单张 H100 80GB。6,114,304 个可训练参数，推理每次速度求值执行 2 + 2×4 + 2 个双流块。
+# 训练读取预计算的 vil_latent，像素域评估才需要原始 vil 和冻结的 FlowCast AE。
+model_args:
+  backbone: looped_dit
+  latent_size: 48
+  patch_size: 2
+  dim: 192
+  num_heads: 6
+  loop_split: [2, 2, 2]  # 循环前、共享循环核心、循环后的双流块数
+  num_loops: 4
+  use_xsa: true
+  deep_supervision: true
+  fm_sigma: 0.01
+  sample_steps: 10
+  learning_rate: 0.0001
+  weight_decay: 0.0001
+  use_ema: true
+  ema_decay: 0.999
+  vae_checkpoint_path: /workspace/share/code/precipitation/chaosbench_precipitation_nowcasting/checkpoints/flowcast/ae_early_stopping_model.pt
+
+data_args:
+  zarr_root: /workspace/data/sevir/sevir-data-zarr
+  latent_store: vil_latent
+  event_timestamps_path: ../assets/sevir/event_timestamps.json
+  vil_missing_path: ../assets/sevir/event_vil_missing.json
+  latent_stats_path: ../assets/sevir/flowcast_latent_stats.json
+  vil_missing_threshold: 0.01
+  event_type: [storm, random]
+  date_train_before: '2019-01-01'
+  date_val_before: '2019-06-01'
+  in_frames: 13
+  out_frames: 12  # 每次联合预测整个未来小时
+  stride:
+    storm: 4
+    random: 12
+
+train_args:
+  seed: 42
+  output_dir: ../runs/looped_dit_sevir_6m_k4_seq12_h100
+  batch_size: 192  # 单卡起始值，若显存不足先降至 128
+  num_workers: 8
+  accelerator: gpu
+  devices: 1
+  precision: bf16-mixed
+  max_epochs: 300
+  gradient_clip_val: 1.0
+
+eval_args:
+  output_dir: ../outputs/looped_dit_sevir_6m_k4_seq12_h100/val
+  device: cuda
+  split: val
+  use_ema: true
+  rollout: 12
+  members: 4
+  steps: 10
+  batch_size: 8
+  num_workers: 4
+  ae_chunk_size: 8
+  seed: 42

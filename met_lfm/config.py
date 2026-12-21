@@ -10,7 +10,7 @@ PATH_KEYS = {
     "model_args": ("vae_checkpoint_path",),
     "data_args": ("zarr_root", "event_timestamps_path",
                   "vil_missing_path", "latent_stats_path"),
-    "train_args": ("output_dir", "warm_start_checkpoint"),
+    "train_args": ("output_dir", "warm_start_checkpoint", "resume_from_checkpoint"),
     "eval_args": ("output_dir",),
 }
 

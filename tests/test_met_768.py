@@ -7,7 +7,7 @@ import torch
 
 from scripts.h20.train768 import (
     BATCH, EFFECTIVE, N_TRAIN, N_TRAIN_12, N_VAL, WORLDS, WindowBatches,
-    accumulation, latest, production_config, publish, targets,
+    accumulation, latest, production_config, publish, signature_for, targets,
 )
 
 
@@ -81,6 +81,72 @@ class TrainingPlanTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 publish(pending, ["last.ckpt"], sig, 2)
             self.assertEqual((root / "last.ckpt").read_bytes(), before)
+
+    def test_rollout_transfer_then_local_resume(self):
+        configs = Path(__file__).resolve().parents[1] / "configs"
+        old = production_config(configs / "met_sevir_768_stochastic_rollout.yaml")
+        new = production_config(configs / "met_sevir_768_rollout_resume100_h100_2gpu.yaml")
+        self.assertEqual(new["train_args"]["milestones"], list(range(55, 101, 5)))
+        self.assertEqual(accumulation(new["train_args"]["devices"]), 8)
+        self.check_rollout_transfer(old, new)
+
+    def test_swin_in6_rollout_transfer_then_local_resume(self):
+        configs = Path(__file__).resolve().parents[1] / "configs"
+        old = production_config(configs / "met_sevir_768_swin_in6_rollout_h100_2gpu.yaml")
+        new = production_config(configs / "met_sevir_768_swin_in6_rollout_resume100_h100_2gpu.yaml")
+        t = new["train_args"]
+        src = Path(old["train_args"]["output_dir"]) / "checkpoints/epoch_050.ckpt"
+        self.assertEqual(Path(t["resume_from_checkpoint"]), src)
+        self.assertNotIn("warm_start_checkpoint", t)
+        self.assertNotEqual(t["output_dir"], old["train_args"]["output_dir"])
+        self.assertEqual((t["max_epochs"], t["monitor_metric"]), (100, "val_rollout_mse"))
+        self.assertEqual(accumulation(t["devices"], t["batch_size"]), 6)
+        self.check_rollout_transfer(old, new)
+
+    def check_rollout_transfer(self, old, new):
+        model = old["model_args"]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            src = out / "epoch_050.ckpt"
+            new["train_args"]["resume_from_checkpoint"] = str(src)
+            sig = signature_for(new, 1, N_TRAIN_12, N_VAL)
+            original = signature_for(old, 1, N_TRAIN_12, N_VAL)
+            with self.assertRaises(FileNotFoundError):
+                latest(out, sig)
+            state = {
+                "h20": dict(signature=original, epoch=50, step=5700, reason="max_epochs",
+                            wait_count=47, best_val=0.26),
+                "epoch": 49, "global_step": 5700, "loops": {"fit_loop": {}},
+                "callbacks": {"EarlyStopping": dict(wait_count=47, best_score=0.26, patience=50)},
+                "state_dict": {"velocity.w": torch.ones(1), "ema.w": torch.ones(1)},
+                "optimizer_states": [{"param_groups": [dict(lr=model["learning_rate"],
+                                                            weight_decay=model["weight_decay"])],
+                                      "state": {0: dict(step=5700, exp_avg=torch.zeros(1),
+                                                        exp_avg_sq=torch.zeros(1))}}],
+            }
+            state["h20"]["reason"] = "pause"
+            torch.save(state, src)
+            with self.assertRaisesRegex(RuntimeError, "completed"):
+                latest(out, sig)
+            state["h20"]["reason"] = "max_epochs"
+            state["optimizer_states"][0]["param_groups"][0]["lr"] = 0.0
+            torch.save(state, src)
+            with self.assertRaisesRegex(RuntimeError, "AdamW"):
+                latest(out, sig)
+            state["optimizer_states"][0]["param_groups"][0]["lr"] = model["learning_rate"]
+            torch.save(state, src)
+            path, meta = latest(out, sig, scan_source=True)
+            self.assertEqual((path, meta["epoch"], meta["wait_count"]), (src, 50, 47))
+            self.assertNotEqual(meta["reason"], "max_epochs")
+            with self.assertRaisesRegex(RuntimeError, "signature"):
+                latest(out, dict(sig, data=dict(sig["data"], stride={"storm": 12})))
+            state["h20"].update(signature=sig, epoch=52, step=5928, reason=None)
+            state.update(epoch=51, global_step=5928)
+            state["callbacks"]["EarlyStopping"]["patience"] = 100
+            state["optimizer_states"][0]["state"][0]["step"] = 5928
+            (out / "checkpoints").mkdir()
+            torch.save(state, out / "checkpoints/last.ckpt")
+            self.assertEqual(latest(out, sig)[1]["epoch"], 52)
 
 
 if __name__ == "__main__":

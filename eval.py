@@ -1,4 +1,4 @@
-"""Evaluate autoregressive latent flow ensembles on original SEVIR VIL."""
+"""Evaluate single-frame or joint latent flow ensembles on original SEVIR VIL."""
 
 import argparse
 import json
@@ -27,14 +27,14 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--checkpoint", type=Path, required=True)
-    parser.add_argument("--compare-config", type=Path, help="Looped-DiT YAML to compare with the MeT --config.")
-    parser.add_argument("--compare-checkpoint", type=Path, help="Matching Looped-DiT checkpoint.")
+    parser.add_argument("--compare-config", type=Path, help="Second YAML for a MeT/C²OT, MeT/Looped-DiT or exposure comparison.")
+    parser.add_argument("--compare-checkpoint", type=Path, help="Matching second checkpoint.")
     parser.add_argument("--split", choices=["val", "test"], help="Defaults to val for comparison, YAML otherwise.")
     parser.add_argument("--seed", type=int, help="First ensemble seed, shared across models.")
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--limit-samples", type=_positive_int)
     parser.add_argument("--device")
-    parser.add_argument("--steps", type=_positive_int, help="Euler steps per forecast frame.")
+    parser.add_argument("--steps", type=_positive_int, help="Euler steps per generated block (one frame by default).")
     parser.add_argument("--loops", type=_positive_int, help="Looped-DiT core passes per velocity call.")
     parser.add_argument("--rollout", type=_positive_int, help="Total forecast frames per member.")
     parser.add_argument("--members", type=_positive_int, help="Ensemble size.")
@@ -53,11 +53,19 @@ class ForecastRun:
         model_args = config["model_args"]
         self.backbone = model_args.get("backbone", "met")
         checkpoint = torch.load(path, map_location="cpu", weights_only=False)
-        saved = (checkpoint.get("hyper_parameters") or {}).get("model_args", {})
+        hparams = checkpoint.get("hyper_parameters") or {}
+        saved = hparams.get("model_args", {})
+        self.exposed = hparams.get("data_args", {}).get("include_val_test_in_train", False)
+        if self.exposed != config["data_args"].get("include_val_test_in_train", False):
+            raise ValueError(f"include_val_test_in_train does not match the training checkpoint {path}")
+        self.global_step = checkpoint.get("global_step")
+        self.epoch = checkpoint.get("epoch")
         # These options can change the prediction without changing state dict shapes.
         defaults = {"num_heads": 6}
         if self.backbone == "met":
             defaults.update(window_size=0, shift_size=0)
+            if saved.get("c2ot_weight", 0) != model_args.get("c2ot_weight", 0):
+                raise ValueError(f"c2ot_weight does not match the training checkpoint {path}")
         if self.backbone == "looped_dit":
             defaults["use_xsa"] = True
         for key, default in defaults.items():
@@ -90,16 +98,26 @@ class ForecastRun:
     def save(self, directory, protocol):
         results = self.metrics.finalize()
         results.update(protocol)
+        if self.exposed:
+            results["include_val_test_in_train"] = True
+        if self.model.c2ot_weight:
+            results["c2ot_weight"] = self.model.c2ot_weight
         if self.backbone == "looped_dit":
             results["num_loops"] = self.model.velocity.num_loops
+            if self.global_step is not None:
+                results.update(epoch=self.epoch, global_step=self.global_step)
+        block = self.model.out_frames
         results.update(
+            out_frames=block,
+            velocity_evals_per_member=((protocol["rollout"] + block - 1) // block) * protocol["steps"],
             backbone=self.backbone, checkpoint=str(self.path.resolve()), use_ema=self.use_ema,
             avg_time_per_ensemble_prediction_sec=self.seconds / protocol["num_samples"],
         )
         directory.mkdir(parents=True, exist_ok=True)
         metrics_path = directory / "metrics.json"
         metrics_path.write_text(json.dumps(results, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-        print(f"{self.backbone} CSI-M {results['csi_from_mean_m']} | 16-pooled CSI-M {results['csi_pool_from_mean_m']}")
+        label = "exposed" if self.exposed else self.backbone
+        print(f"{label} CSI-M {results['csi_from_mean_m']} | 16-pooled CSI-M {results['csi_pool_from_mean_m']}")
         print(f"FSS {results['fss_m_from_mean']} | CRPS {results['crps_mean']}")
         print(f"Saved {metrics_path.resolve()}")
         return results
@@ -111,8 +129,10 @@ def main():
     config = load_config(args.config)
     models = [(config, args.checkpoint)]
     comparing = args.compare_config is not None
+    exposure_pair = False
     if comparing:
         other = load_config(args.compare_config)
+        exposure_pair = other["data_args"].get("include_val_test_in_train") is True
         check_pair(config, other)
         models.append((other, args.compare_checkpoint))
     if args.loops is not None:
@@ -120,6 +140,8 @@ def main():
         if looped.get("backbone") != "looped_dit":
             raise ValueError("--loops requires the looped_dit backbone.")
         looped["num_loops"] = args.loops
+        if exposure_pair:
+            config["model_args"]["num_loops"] = args.loops
 
     model_args, data_args, eval_args = config["model_args"], config["data_args"], config["eval_args"]
     split = args.split or ("val" if comparing else eval_args.get("split", "test"))
@@ -132,7 +154,9 @@ def main():
     batch_size = args.batch_size or eval_args.get("batch_size", 1)
     output_dir = args.output_dir or Path(eval_args.get("output_dir", "outputs/eval"))
     if args.output_dir is None:
-        if comparing:
+        if exposure_pair:
+            output_dir = Path(other["eval_args"].get("output_dir", "outputs/exposure/val")).parent / split
+        elif comparing:
             output_dir = output_dir.parent / f"compare_{split}" / time.strftime("%Y%m%d_%H%M%S")
         elif split != eval_args.get("split", "test"):
             output_dir = output_dir / split
@@ -171,6 +195,16 @@ def main():
     runs = [ForecastRun(cfg, path, device, rollout, members, seed) for cfg, path in models]
     if comparing and runs[0].use_ema != runs[1].use_ema:
         raise ValueError("Both models must use the same EMA setting for comparison.")
+    if exposure_pair and any(run.epoch is None or run.global_step is None for run in runs):
+        raise ValueError("Exposure comparison requires epoch and global_step in both checkpoints.")
+    # Independently selected best checkpoints may come from different epochs.
+    if exposure_pair and any(run.path.name == "last.ckpt" for run in runs):
+        if not all(run.path.name == "last.ckpt" for run in runs):
+            raise ValueError("Do not mix last.ckpt with a best checkpoint in an exposure comparison.")
+        if runs[0].global_step != runs[1].global_step:
+            raise ValueError("Exposure comparison requires matching checkpoint global_step values.")
+        if any(run.epoch != cfg["train_args"].get("max_epochs", 100) - 1 for run, (cfg, _) in zip(runs, models)):
+            raise ValueError("Wait for both training runs to finish and use their final last.ckpt files.")
     ae = load_autoencoder(model_args["vae_checkpoint_path"], device)
     mean, std = load_latent_stats(data_args["latent_stats_path"])
     print(f"Evaluating {len(dataset)}/{available} SEVIR {split} windows, {rollout} leads, {members} members on {device}.")
@@ -199,6 +233,10 @@ def main():
             if not torch.isfinite(predictions).all():
                 raise ValueError(f"Encountered nonfinite {run.backbone} forecasts.")
             run.metrics.update(truth, (predictions * 255).clamp_(0, 255))
+        if comparing and rollout % runs[1].model.out_frames:
+            # A truncated joint block draws extra noise. Align the next batch's seeds.
+            for single, joint in zip(runs[0].generators, runs[1].generators):
+                single.set_state(joint.get_state())
         if batch % 100 == 0:
             print(f"Evaluated {batch}/{len(loader)} batches.", flush=True)
 
@@ -209,8 +247,12 @@ def main():
         limit_events=limit_events, seed=seed, batch_size=batch_size, in_frames=data_args.get("in_frames", 13),
     )
     if comparing:
-        met, looped = [run.save(output_dir / run.backbone, protocol) for run in runs]
-        write_comparison(output_dir, met, looped, protocol)
+        if runs[1].backbone == "met":
+            names = ("baseline", "c2ot")
+        else:
+            names = ("baseline", "exposed") if exposure_pair else ("met", "looped_dit")
+        first, second = [run.save(output_dir / name, protocol) for run, name in zip(runs, names)]
+        write_comparison(output_dir, first, second, protocol)
     else:
         runs[0].save(output_dir, protocol)
 

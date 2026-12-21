@@ -41,6 +41,10 @@ class SEVIRDataset(Dataset):
         self.window_size = self.in_frames + self.out_frames
         if self.in_frames < 1 or self.out_frames < 1 or self.window_size > 49:
             raise ValueError("A SEVIR window needs positive context and forecast lengths totaling at most 49")
+        # Shorter histories can start later to keep the same forecast origins.
+        start_offset = data_args.get("window_start_offset", 0)
+        if type(start_offset) is not int or not 0 <= start_offset <= 49 - self.window_size:
+            raise ValueError("window_start_offset must leave room for a complete SEVIR window")
 
         train_before = date.fromisoformat(str(data_args.get("date_train_before", "2019-01-01")))
         val_before = date.fromisoformat(str(data_args.get("date_val_before", "2019-06-01")))
@@ -111,7 +115,7 @@ class SEVIRDataset(Dataset):
                 raise ValueError(f"Stride for {event_type} must be positive")
             self.windows.extend(
                 (event_type, event_id, index, start)
-                for start in range(0, 50 - self.window_size, stride)
+                for start in range(start_offset, 50 - self.window_size, stride)
             )
         self.num_events = len(events)
 

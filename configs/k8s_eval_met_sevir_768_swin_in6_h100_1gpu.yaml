@@ -1,0 +1,91 @@
+# 仓库根目录启动，只评估 6 帧单步模型的 best.ckpt，不读取微调目录。
+# kubectl create -f configs/k8s_eval_met_sevir_768_swin_in6_h100_1gpu.yaml
+# kubectl -n qihou-namespace logs -f job/eval-met-sevir-768-swin-in6-h100-1gpu
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: eval-met-sevir-768-swin-in6-h100-1gpu
+  namespace: qihou-namespace
+  labels:
+    bingokube.bingosoft.net/tenant: bkt8wg83
+    job-name: eval-met-sevir-768-swin-in6-h100-1gpu
+spec:
+  backoffLimit: 0
+  completionMode: NonIndexed
+  completions: 1
+  parallelism: 1
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      annotations:
+        bingokube-nvs.bingosoft.net/networkInterfaces: '{"networkInterface":[{"virtualNetworkId":"vn-57d96496","isDefaultGateway":true}]}'
+        bingomatrix.bingosoft.net/ai-device-type: container0:Device
+        bingomatrix.bingosoft.net/isRDMAHostModel: "true"
+        bingomatrix.bingosoft.net/vgpu-model-to-use: '[NVIDIA H100 80GB HBM3]'
+        bingomatrix.bingosoft.net/vgpu-type: full
+      labels:
+        bingokube.bingosoft.net/vnId-vn-57d96496: ""
+        job-name: eval-met-sevir-768-swin-in6-h100-1gpu
+    spec:
+      containers:
+      - name: container0
+        image: registry.bingosoft.net/pytorch/pytorch:2.11.0-cuda12.8-mamba3-scipy-mpl
+        imagePullPolicy: IfNotPresent
+        command: [/bin/sh, -c]
+        workingDir: /workspace/share/code/precipitation/chaosbench_precipitation_met
+        env:
+        - name: PYTORCH_ALLOC_CONF
+          value: expandable_segments:True
+        - name: PYTHONUNBUFFERED
+          value: "1"
+        - name: OMP_NUM_THREADS
+          value: "1"
+        - name: BLOSC_NTHREADS
+          value: "1"
+        args:
+        - |
+          set -eu
+          ckpt=runs/met_sevir_768_swin_in6_h100_2gpu/checkpoints/best.ckpt
+          test -s "$ckpt"
+          python -c 'import torch; assert torch.cuda.device_count() == 1, "Expected one CUDA device"'
+          exec python eval.py --config configs/eval_met_sevir_768_swin_in6_h100_1gpu.yaml --checkpoint "$ckpt"
+        resources:
+          limits:
+            cpu: "16"
+            memory: 128Gi
+            nvidia.com/vgpu: "1"
+            nvidia.com/vgpu-cores: "100"
+            nvidia.com/vgpu-mem: "81089"
+          requests:
+            cpu: "16"
+            memory: 128Gi
+            nvidia.com/vgpu: "1"
+            nvidia.com/vgpu-cores: "100"
+            nvidia.com/vgpu-mem: "81089"
+        volumeMounts:
+        - mountPath: /workspace
+          name: pvc-sqptxi
+        - mountPath: /workspace/data
+          name: hostpath-ciftfn
+        - mountPath: /workspace/tmp
+          name: hostpath-nmenbf
+        - mountPath: /dev/shm
+          name: shm-p8vsuj
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 30
+      volumes:
+      - name: pvc-sqptxi
+        persistentVolumeClaim:
+          claimName: panqy
+      - name: hostpath-ciftfn
+        hostPath:
+          path: /share/data
+          type: ""
+      - name: hostpath-nmenbf
+        hostPath:
+          path: /share/tmp
+          type: ""
+      - name: shm-p8vsuj
+        emptyDir:
+          medium: Memory
+          sizeLimit: 64Gi

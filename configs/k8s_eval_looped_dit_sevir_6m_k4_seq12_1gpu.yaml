@@ -1,0 +1,108 @@
+# 训练完成后单独提交。使用最优 checkpoint 的 EMA 评估 test 前 200 个有效事件。
+# kubectl create -f configs/k8s_eval_looped_dit_sevir_6m_k4_seq12_1gpu.yaml
+# kubectl -n qihou-namespace logs -f job/eval-looped-dit-sevir-6m-k4-seq12-test200-1gpu
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: eval-looped-dit-sevir-6m-k4-seq12-test200-1gpu
+  namespace: qihou-namespace
+  labels:
+    bingokube.bingosoft.net/tenant: bkt8wg83
+    job-name: eval-looped-dit-sevir-6m-k4-seq12-test200-1gpu
+spec:
+  backoffLimit: 0
+  completionMode: NonIndexed
+  completions: 1
+  parallelism: 1
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      annotations:
+        bingokube-nvs.bingosoft.net/networkInterfaces: '{"networkInterface":[{"virtualNetworkId":"vn-57d96496","isDefaultGateway":true}]}'
+        bingomatrix.bingosoft.net/ai-device-type: container0:Device
+        bingomatrix.bingosoft.net/isRDMAHostModel: "true"
+        bingomatrix.bingosoft.net/vgpu-model-to-use: '[NVIDIA H100 80GB HBM3]'
+        bingomatrix.bingosoft.net/vgpu-type: full
+      labels:
+        bingokube.bingosoft.net/vnId-vn-57d96496: ""
+        job-name: eval-looped-dit-sevir-6m-k4-seq12-test200-1gpu
+    spec:
+      containers:
+      - name: container0
+        image: registry.bingosoft.net/pytorch/pytorch:2.11.0-cuda12.8-mamba3-scipy-mpl
+        imagePullPolicy: IfNotPresent
+        command: [/bin/sh, -c]
+        workingDir: /workspace/share/code/precipitation/chaosbench_precipitation_met
+        env:
+        - name: PYTORCH_CUDA_ALLOC_CONF
+          value: expandable_segments:True
+        - name: PYTHONUNBUFFERED
+          value: "1"
+        - name: OMP_NUM_THREADS
+          value: "1"
+        - name: BLOSC_NTHREADS
+          value: "1"
+        args:
+        - |
+          set -eu
+          baseline=looped_dit_sevir_6m_k4_seq12_h100
+          # train.py 保留一个按 val_loss 选出的文件和 last.ckpt。避免误选最后一轮。
+          set -- "runs/$baseline/checkpoints/"[0-9]*-*-*.ckpt
+          if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+            echo "Expected exactly one best checkpoint, got: $*" >&2
+            exit 1
+          fi
+          echo "Evaluating $1"
+          # 先解析相对路径，再将测试副本写入当前 Pod，不改共享训练配置。
+          python - "configs/$baseline.yaml" <<'PY'
+          import sys
+          import yaml
+          from met_lfm.config import load_config
+
+          config = load_config(sys.argv[1])
+          config["eval_args"].update(split="test", limit_events=200)
+          with open("/tmp/seq12_test200.yaml", "w", encoding="utf-8") as f:
+              yaml.safe_dump(config, f)
+          PY
+          exec python eval.py --config /tmp/seq12_test200.yaml --checkpoint "$1" \
+            --split test --output-dir "outputs/$baseline/test200"
+        resources:
+          limits:
+            cpu: "16"
+            memory: 128Gi
+            nvidia.com/vgpu: "1"
+            nvidia.com/vgpu-cores: "100"
+            nvidia.com/vgpu-mem: "81089"
+          requests:
+            cpu: "16"
+            memory: 128Gi
+            nvidia.com/vgpu: "1"
+            nvidia.com/vgpu-cores: "100"
+            nvidia.com/vgpu-mem: "81089"
+        volumeMounts:
+        - mountPath: /workspace
+          name: pvc-sqptxi
+        - mountPath: /workspace/data
+          name: hostpath-ciftfn
+        - mountPath: /workspace/tmp
+          name: hostpath-nmenbf
+        - mountPath: /dev/shm
+          name: shm-p8vsuj
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 30
+      volumes:
+      - name: pvc-sqptxi
+        persistentVolumeClaim:
+          claimName: panqy
+      - name: hostpath-ciftfn
+        hostPath:
+          path: /share/data
+          type: ""
+      - name: hostpath-nmenbf
+        hostPath:
+          path: /share/tmp
+          type: ""
+      - name: shm-p8vsuj
+        emptyDir:
+          medium: Memory
+          sizeLimit: 64Gi

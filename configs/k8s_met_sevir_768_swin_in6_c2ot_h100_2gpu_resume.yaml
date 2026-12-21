@@ -1,0 +1,112 @@
+# 双卡 H100 续训 Pure Swin-MeT C²OT。沿用原目录，自动选择已完成第 139 轮或更新的断点。
+# kubectl create -f configs/k8s_met_sevir_768_swin_in6_c2ot_h100_2gpu_resume.yaml
+# kubectl -n qihou-namespace logs -f job/met-sevir-768-swin-in6-c2ot-h100-2gpu-resume
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: met-sevir-768-swin-in6-c2ot-h100-2gpu-resume
+  namespace: qihou-namespace
+  labels:
+    bingokube.bingosoft.net/tenant: bkt8wg83
+    job-name: met-sevir-768-swin-in6-c2ot-h100-2gpu-resume
+spec:
+  backoffLimit: 0
+  completionMode: NonIndexed
+  completions: 1
+  parallelism: 1
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      annotations:
+        bingokube-nvs.bingosoft.net/networkInterfaces: '{"networkInterface":[{"virtualNetworkId":"vn-57d96496","isDefaultGateway":true}]}'
+        bingomatrix.bingosoft.net/ai-device-type: container0:Device
+        bingomatrix.bingosoft.net/isRDMAHostModel: "true"
+        bingomatrix.bingosoft.net/vgpu-model-to-use: '[NVIDIA H100 80GB HBM3]'
+        bingomatrix.bingosoft.net/vgpu-type: full
+      labels:
+        bingokube.bingosoft.net/vnId-vn-57d96496: ""
+        job-name: met-sevir-768-swin-in6-c2ot-h100-2gpu-resume
+    spec:
+      containers:
+      - name: container0
+        image: registry.bingosoft.net/pytorch/pytorch:2.11.0-cuda12.8-mamba3-scipy-mpl
+        imagePullPolicy: IfNotPresent
+        command: ["/bin/bash", "-c"]
+        workingDir: /workspace/share/code/precipitation/chaosbench_precipitation_met
+        env:
+        - name: MET_CONFIG
+          value: configs/met_sevir_768_swin_in6_c2ot_h100_2gpu.yaml
+        args:
+        - |
+          set -euo pipefail
+          export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1}"
+          run_dir=/workspace/share/code/precipitation/chaosbench_precipitation_met/runs/met_sevir_768_swin_in6_c2ot_h100_2gpu
+          test -d "$run_dir/checkpoints" || { echo "Missing checkpoints in $run_dir" >&2; exit 1; }
+          exec > >(tee -a "$run_dir/console.log") 2>&1
+          python - "$MET_CONFIG" "$run_dir" <<'PY'
+          import sys
+          from pathlib import Path
+          import torch
+          import scipy.optimize
+          from scripts.h20.train768 import (
+              N_TRAIN, N_VAL, expected_params, latest, production_config, signature_for,
+          )
+
+          if torch.cuda.device_count() != 2 or not all("H100" in torch.cuda.get_device_name(i) for i in range(2)):
+              raise SystemExit("Expected two H100 GPUs")
+          cfg = production_config(sys.argv[1])
+          out = Path(cfg["train_args"]["output_dir"])
+          if out != Path(sys.argv[2]) or cfg["model_args"].get("c2ot_weight") != 576.0:
+              raise SystemExit("Unexpected C2OT configuration or output directory")
+
+          # 与训练入口共用断点校验和选择逻辑。中断时 best 比 last 更新一轮。
+          sig = signature_for(cfg, expected_params(cfg), N_TRAIN, N_VAL)
+          path, meta = latest(out, sig)
+          if path is None or meta["epoch"] < 139:
+              raise SystemExit("Resume requires a C2OT checkpoint at epoch 139 or later")
+          print(f"Resume {path} global_step={meta['step']} next_epoch={meta['epoch'] + 1}", flush=True)
+          PY
+          # Windows 经 rsync 同步的脚本可能带 CRLF。保留 $0 以便启动器定位仓库。
+          launcher=scripts/h20/run768.sh
+          script=$(tr -d '\r' < "$launcher")
+          exec bash -c "$script" "$launcher" start
+        resources:
+          limits:
+            cpu: "48"
+            memory: 256Gi
+            nvidia.com/vgpu: "2"
+            nvidia.com/vgpu-cores: "200"
+            nvidia.com/vgpu-mem: "162178"
+          requests:
+            cpu: "48"
+            memory: 256Gi
+            nvidia.com/vgpu: "2"
+            nvidia.com/vgpu-cores: "200"
+            nvidia.com/vgpu-mem: "162178"
+        volumeMounts:
+        - mountPath: /workspace
+          name: pvc-sqptxi
+        - mountPath: /workspace/data
+          name: hostpath-ciftfn
+        - mountPath: /workspace/tmp
+          name: hostpath-nmenbf
+        - mountPath: /dev/shm
+          name: shm-p8vsuj
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 30
+      volumes:
+      - name: pvc-sqptxi
+        persistentVolumeClaim:
+          claimName: panqy
+      - name: hostpath-ciftfn
+        hostPath:
+          path: /share/data
+          type: ""
+      - name: hostpath-nmenbf
+        hostPath:
+          path: /share/tmp
+          type: ""
+      - name: shm-p8vsuj
+        emptyDir:
+          medium: Memory
+          sizeLimit: 64Gi

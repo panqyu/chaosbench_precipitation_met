@@ -1,6 +1,6 @@
 # ChaosBench · SEVIR 降水临近预报
 
-给定 13 帧历史雷达观测，模型每次生成下一帧，再将预测加入滑动窗口。连续滚动 12 次，得到未来 5–60 分钟、间隔 5 分钟的 VIL 集合预报。
+给定 13 帧历史雷达观测，预测未来 5–60 分钟、间隔 5 分钟的 VIL 序列。MeT 逐帧生成，Looped-DiT 支持逐帧生成和 12 帧联合生成。
 
 | 速度骨干 | 历史信息如何参与预测 | 配置 |
 | --- | --- | --- |
@@ -22,25 +22,75 @@ python eval.py --config configs/looped_dit_sevir.yaml --checkpoint runs/looped_d
 
 `last.ckpt` 是最近保存的 checkpoint。若要评估验证集速度 MSE 最低的权重，使用同目录下以 epoch、step 和 val_loss 命名的文件。默认评估结果写入 `outputs/looped_dit_sevir/metrics.json`。
 
+### 单卡 H100 · 逐帧与整段生成
+
+`data_args.out_frames` 决定一次积分生成的帧数。`eval_args.rollout` 决定评估的总预报帧数。下列两种 Looped-DiT 均取过去 13 帧，预测未来一小时，使用 4 轮共享核心、XSA、深监督和 EMA。
+
+| 生成方式 | 可训练参数 | 目标输入 | 每个集合成员的速度求值次数（10 步 Euler） |
+|---|---:|---|---:|
+| [逐帧对照](configs/looped_dit_sevir_6m_k4_h100.yaml) | 6,033,232 | 每次 1 帧，更新历史后继续 | 120 |
+| [联合预测](configs/looped_dit_sevir_6m_k4_seq12_h100.yaml) | 6,114,304 | 一次联合生成 12 帧 | 10 |
+
+联合模型将 12 帧带噪 latent 按时效排成 48 个通道。每个 2×2 目标 patch 有 192 个值，投影后仍为 192 维。历史与目标各有 576 个空间 token。每个样本共享一个流时间，12 帧分别采样噪声。四个监督出口都预测 `[B,12,4,48,48]` 的整段速度。推理时只读末轮，每个 Euler 步同步更新所有时效。请求超过 12 帧时按整段更新历史，末段按需截取。
+
+逐帧与联合模型的目标嵌入和速度头形状不同，不能互用权重。下面的 13→12 基线和暴露组训练 Job 都从各自原目录的最佳 checkpoint 续训至**总计 300 轮**。提交前保留服务器上的 `runs/`，确认同组旧任务已停止。每组 `checkpoints/` 需有且仅有一个以轮次、步数和验证损失命名的权重。启动时会打印恢复路径，找不到唯一权重时直接退出。Job 将选中的权重复制到 `checkpoints/resume/` 再恢复，保留续训起点。这样刷新最佳记录时，`checkpoints/` 顶层仍只有一份最佳权重。两组每轮单独更新 `last.ckpt`，供恢复训练使用。首次从头训练可用 `python train.py --config <训练配置路径>`。
+
+```bash
+kubectl create -f configs/k8s_looped_dit_sevir_6m_k4_seq12_1gpu.yaml
+kubectl -n qihou-namespace logs -f job/train-looped-dit-sevir-6m-k4-seq12-1gpu-r300
+
+# 确认训练完成后执行
+kubectl create -f configs/k8s_eval_looped_dit_sevir_6m_k4_seq12_1gpu.yaml
+kubectl -n qihou-namespace logs -f job/eval-looped-dit-sevir-6m-k4-seq12-test200-1gpu
+```
+
+单卡 H100 训练 Job 会将终端输出和错误追加到共享目录下的 `console.log`，保留 Lightning 的 `logs/version_N/metrics.csv`。新提交的任务可在服务器的仓库根目录用以下命令查看。日志中的 `epoch` 和 `step` 与 CSV 一致，从 0 开始。断点续训后请查看最新的 `version_N`。
+
+```bash
+# 13→12 联合预测。查看 13→1 对照时，将目录名中的 _seq12 去掉。
+tail -n 20 -F runs/looped_dit_sevir_6m_k4_seq12_h100/console.log
+```
+
+训练保存到 `runs/looped_dit_sevir_6m_k4_seq12_h100/`。13→12 基线的独立评估 Job 按最低验证损失选取 checkpoint，使用其 EMA 权重，评估 `test` 前 200 个有效事件，与下方配对 Job 使用相同的窗口。结果写入 `outputs/looped_dit_sevir_6m_k4_seq12_h100/test200/metrics.json`。与逐帧模型比较时，需统一评估窗口、种子、批量、4 个集合成员和预报时效，再按 CSI-M、强回波 CSI、FSS、CRPS 和每窗口耗时比较。两者的训练窗口数和监督时效不同，`val_loss` 仅用于各自选点。
+
+### 13→12 数据泄漏对照
+
+[暴露组](configs/looped_dit_sevir_6m_k4_seq12_exposed_h100.yaml)启用 `data_args.include_val_test_in_train: true`。每轮从三个划分合并的 latent 窗口中无放回随机抽取与原 train 等量的窗口，下一轮重新抽样。基线和暴露组的每轮样本数、批次大小和更新步数一致。原 val 仍单独计算验证损失，像素评估保留原始日期划分和缺测筛选。
+
+将 `train.py`、`eval.py`、`met_lfm/comparison.py` 和 `configs/` 中对应的两组 `*seq12*` 配置一起上传。暴露组和基线组使用各自的训练配置、日志和权重目录。
+
+```bash
+kubectl create -f configs/k8s_looped_dit_sevir_6m_k4_seq12_exposed_1gpu.yaml
+kubectl -n qihou-namespace logs -f job/train-looped-dit-sevir-6m-k4-seq12-exposed-1gpu-r300
+
+# 两组训练完成后，提交一次配对评估，各自按最低 val_loss 选取权重
+kubectl create -f configs/k8s_eval_looped_dit_sevir_6m_k4_seq12_exposed_1gpu.yaml
+kubectl -n qihou-namespace logs -f job/eval-looped-dit-sevir-6m-k4-seq12-exposed-best-test200-1gpu
+```
+
+配对 Job 仅读取 `test` 按时间排序的前 200 个有效事件的全部窗口，与仓库 FlowCast 的事件范围一致。当前为 804 个窗口，batch size 8 时共 101 批。Job 在 Pod 内为第一份评估配置设置 `eval_args.limit_events: 200`，共享 YAML 保持不变。
+
+配对评估使用两组各自 `val_loss` 最低的 checkpoint 中的 EMA 权重。每组只读取 `checkpoints/` 顶层唯一的带编号文件，忽略 `last.ckpt` 和 `resume/`。两组的最佳 epoch 和训练步数可以不同，报告分别记录。暴露组的验证集参与了训练和选点。两组共享同一批数据和相同的集合噪声。结果写到 `outputs/looped_dit_sevir_6m_k4_seq12_exposed_h100/test200_best/comparison.md` 和同目录的 `comparison.json`。差值为暴露组减基线。CSI-M 和 FSS 的正差值、MSE 和 CRPS 的负差值表示得分改善。**暴露组成绩仅用于数据泄漏诊断，不能作为独立测试集的泛化成绩。**
+
 ### 双流与共享核心
 
 ```mermaid
 flowchart TB
     H["13 帧历史 latent<br/>按时间合并成 52 通道"] --> HE["2×2 分块 · 历史预编码 × 2"]
-    X["单帧带噪 latent<br/>4 通道"] --> XE["2×2 分块 · 加入流时间 t"]
+    X["带噪目标 latent<br/>单帧 4 通道或整段 48 通道"] --> XE["2×2 分块 · 加入流时间 t"]
     HE --> P["前置双流块 × 2"]
     XE --> P
     P --> C["共享核心 A → B<br/>联合注意力 + XSA"]
     C -->|"两路隐状态进入下一轮，共 4 轮"| C
     C -->|"训练每轮读出，推理只读末轮"| D["后置双流块 × 2"]
-    D --> V["目标流 → 速度头<br/>还原为 4 × 48 × 48"]
+    D --> V["目标流 → 速度头<br/>还原为 T × 4 × 48 × 48"]
 ```
 
 两路特征分别有 576 个 192 维 token。每个双流块将它们拼成长度 1,152 的序列，用 2D RoPE 和 6 头联合注意力交互，再分别更新。只有共享核心启用 XSA，去除注意力输出中与当前 token 自身 value 向量平行的分量。
 
-- **共享权重**　`loop_split: [2, 2, 2]` 指前置、核心和后置的双流块数。核心 A 和 B 各有独立参数，四轮重复使用同一对 A、B。推理每次速度求值共执行 12 个双流块，另有两层历史预编码，每个预报帧只计算一次。
+- **共享权重**　`loop_split: [2, 2, 2]` 指前置、核心和后置的双流块数。核心 A 和 B 各有独立参数，四轮重复使用同一对 A、B。推理每次速度求值共执行 12 个双流块，另有两层历史预编码，每个预报块只计算一次。
 - **深监督**　训练时每一轮的隐状态都经过同一组后置块和速度头。四个出口预测同一个速度目标 `target - noise`。损失为末轮 MSE 加前三轮 MSE 的均值。下一轮直接接收双流隐状态，速度预测只用于读出。关闭 `deep_supervision`、只循环一次或进行验证时，仅计算末轮 MSE。
-- **预报时效**　`--loops` 控制一次速度求值中的核心循环次数，`--steps` 控制每帧的 Euler 积分步数，`--rollout` 控制生成的未来帧数。默认依次为 4、10、12。
+- **预报时效**　`--loops` 控制一次速度求值中的核心循环次数，`--steps` 控制每个预报块的 Euler 积分步数，`--rollout` 控制生成的未来帧数。默认依次为 4、10、12。
 
 用同一份权重将核心减至两轮，保持 10 步 Euler 和 12 帧滚动，结果另存以便对比。
 
@@ -54,7 +104,7 @@ python eval.py --config configs/looped_dit_sevir.yaml --checkpoint runs/looped_d
 
 ## 在 SEVIR 验证集比较 MeT 和 Looped-DiT
 
-训练日志中的 `val_loss` 是下一帧的潜空间速度 MSE。要比较未来一小时的雷达预报，使用 `eval.py` 读取原始 `vil`，以 13 帧历史分别生成未来 12 帧，再与同一窗口的真实 VIL 比较。保留训练配置中的 `out_frames: 1`。
+训练日志中的 `val_loss` 是目标预报块的潜空间速度 MSE。`eval.py` 读取原始 `vil`，以 13 帧历史生成未来 12 帧，再与同一窗口的真实 VIL 比较。各模型的 `out_frames` 须与训练时一致。
 
 ### 同时评估两份权重
 
@@ -156,6 +206,6 @@ python train.py --config configs/met_sevir.yaml --batch-size 1 --num-workers 0 -
 python eval.py --config configs/met_sevir.yaml --checkpoint runs/smoke/checkpoints/last.ckpt --limit-samples 1 --steps 1 --members 2 --output-dir outputs/smoke
 ```
 
-以上用一个训练 batch 和一个测试窗口验证入口、权重与 12 步滚动。正式实验使用完整的数据与采样预算。
+以上用一个训练 batch 和一个测试窗口验证入口、权重与 12 帧预报。正式实验使用完整的数据与采样预算。
 
 </details>
