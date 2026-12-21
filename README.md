@@ -1,11 +1,11 @@
 # Pure Swin-MeT-384 训练进度
 
-**训练中　·　第 1 / 300 轮**　　4 卡　　12-21 17:47 北京时间
+**训练中　·　第 1 / 300 轮**　　4 卡　　12-21 17:48 北京时间
 
-- 本轮完成 **50 / 127** 步，累计 **50 / 38,100** 步
+- 本轮完成 **60 / 127** 步，累计 **60 / 38,100** 步
 - 首轮验证完成后显示训练损失和验证损失。
 
-![第 1 轮已完成 50 步](loss_curves.png)
+![第 1 轮已完成 60 步](loss_curves.png)
 
 [逐轮指标 CSV](metrics.csv)　·　[基础代码](https://github.com/panqyu/chaosbench_precipitation_met/tree/d0595a7c79ca31513a12c95200e16d143a38dcb7)　·　[上一组 Swin 训练](https://github.com/panqyu/chaosbench_precipitation_met/tree/met-swin-progress#readme)
 
