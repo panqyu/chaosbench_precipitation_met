@@ -2,10 +2,12 @@
 
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 
 import torch
+import torch.distributed as dist
 from torch.utils.data import DataLoader, Subset
 
 from met_lfm.ae import decode_frames, encode_frames, load_autoencoder
@@ -38,6 +40,7 @@ def parse_args():
     parser.add_argument("--loops", type=_positive_int, help="Looped-DiT core passes per velocity call.")
     parser.add_argument("--rollout", type=_positive_int, help="Total forecast frames per member.")
     parser.add_argument("--members", type=_positive_int, help="Ensemble size.")
+    parser.add_argument("--parallel-members", action="store_true", help="Split ensemble seeds across torchrun ranks.")
     parser.add_argument("--batch-size", type=_positive_int)
     args = parser.parse_args()
     if (args.compare_config is None) != (args.compare_checkpoint is None):
@@ -63,7 +66,7 @@ class ForecastRun:
         # These options can change the prediction without changing state dict shapes.
         defaults = {"num_heads": 6}
         if self.backbone == "met":
-            defaults.update(window_size=0, shift_size=0)
+            defaults.update(window_size=0, shift_size=0, persistent_memory=False)
             if saved.get("c2ot_weight", 0) != model_args.get("c2ot_weight", 0):
                 raise ValueError(f"c2ot_weight does not match the training checkpoint {path}")
         if self.backbone == "looped_dit":
@@ -98,6 +101,8 @@ class ForecastRun:
     def save(self, directory, protocol):
         results = self.metrics.finalize()
         results.update(protocol)
+        if self.model.persistent_memory:
+            results["persistent_memory"] = True
         if self.exposed:
             results["include_val_test_in_train"] = True
         if self.model.c2ot_weight:
@@ -164,6 +169,16 @@ def main():
     if device_name == "auto":
         device_name = "cuda" if torch.cuda.is_available() else "cpu"
     device = torch.device(device_name)
+    rank, world = 0, 1
+    if args.parallel_members:
+        world = int(os.environ.get("WORLD_SIZE", 1))
+        if world < 2 or members % world:
+            raise ValueError("--parallel-members needs torchrun with equally sized member groups.")
+        if device.type == "cuda":
+            device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+            torch.cuda.set_device(device)
+        dist.init_process_group("nccl" if device.type == "cuda" else "gloo")
+        rank = dist.get_rank()
     seed = args.seed if args.seed is not None else eval_args.get("seed", 0)
     chunk_size = eval_args.get("ae_chunk_size", 4)
 
@@ -192,7 +207,9 @@ def main():
         pin_memory=device.type == "cuda",
     )
 
-    runs = [ForecastRun(cfg, path, device, rollout, members, seed) for cfg, path in models]
+    local_members = members // world
+    runs = [ForecastRun(cfg, path, device, rollout, local_members, seed + rank * local_members)
+            for cfg, path in models]
     if comparing and runs[0].use_ema != runs[1].use_ema:
         raise ValueError("Both models must use the same EMA setting for comparison.")
     if exposure_pair and any(run.epoch is None or run.global_step is None for run in runs):
@@ -227,12 +244,20 @@ def main():
                 torch.cuda.synchronize(device)
             started = time.perf_counter()
             predictions = run.predict(history, ae, mean, std, chunk_size, rollout, steps)
+            if world > 1:
+                # Reassemble the original seed order before computing CSI and CRPS.
+                with torch.inference_mode(False):
+                    parts = [torch.empty_like(predictions) for _ in range(world)]
+                dist.all_gather(parts, predictions.contiguous())
+                predictions = torch.cat(parts, dim=1)
+                del parts
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
             run.seconds += encode_seconds + time.perf_counter() - started
             if not torch.isfinite(predictions).all():
                 raise ValueError(f"Encountered nonfinite {run.backbone} forecasts.")
-            run.metrics.update(truth, (predictions * 255).clamp_(0, 255))
+            if rank == 0:
+                run.metrics.update(truth, (predictions * 255).clamp_(0, 255))
         if comparing and rollout % runs[1].model.out_frames:
             # A truncated joint block draws extra noise. Align the next batch's seeds.
             for single, joint in zip(runs[0].generators, runs[1].generators):
@@ -240,6 +265,10 @@ def main():
         if batch % 100 == 0:
             print(f"Evaluated {batch}/{len(loader)} batches.", flush=True)
 
+    if world > 1:
+        dist.destroy_process_group()
+        if rank != 0:
+            return
     protocol = dict(
         thresholds=list(THRESHOLDS), pool_size=16, fss_scales=list(FSS_SCALES),
         crps_method="gaussian", lead_minutes=[5 * lead for lead in range(1, rollout + 1)],

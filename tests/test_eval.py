@@ -75,6 +75,30 @@ class ValidationEvalTest(unittest.TestCase):
     def read(self, name):
         return json.loads((self.root / name).read_text(encoding="utf-8"))
 
+    def test_parallel_members_match_single_process(self):
+        args = self.common + ["--members", "4", "--limit-samples", "3"]
+        self.run_cli(args)
+        expected = self.read("metrics.json")
+        # Replay rank 1 before rank 0, including the one-window final batch.
+        remote = []
+        def gather(parts, local):
+            parts[0].copy_(local)
+            if rank == 1:
+                remote.append(local.clone())
+            parts[1].copy_(local if rank == 1 else remote.pop(0))
+        with (patch.dict("os.environ", WORLD_SIZE="2"),
+              patch.object(evaluator.dist, "init_process_group"),
+              patch.object(evaluator.dist, "destroy_process_group"),
+              patch.object(evaluator.dist, "all_gather", side_effect=gather)):
+            for rank in (1, 0):
+                with patch.object(evaluator.dist, "get_rank", return_value=rank):
+                    self.run_cli(args + ["--parallel-members"])
+        self.assertFalse(remote)
+        actual = self.read("metrics.json")
+        for scores in (expected, actual):
+            scores.pop("avg_time_per_ensemble_prediction_sec")
+        self.assertEqual(actual, expected)
+
     def test_paired_validation_uses_matching_noise_and_partial_last_batch(self):
         build, encoder, noises = self.run_cli(self.paired + ["--limit-samples", "3", "--seed", "0", "--loops", "1"])
         build.assert_called_once()

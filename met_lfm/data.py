@@ -139,6 +139,16 @@ class SEVIRDataset(Dataset):
 def build_train_dataset(config):
     # A common window keeps all sampled leads available, including the longest.
     args = config["model_args"]
+    if args.get("persistent_memory"):
+        data = config["data_args"]
+        if "supervised_steps" in data:
+            # Align the first supervised target with the IN6 forecast origin.
+            history = data["memory_warmup_steps"] + 1
+            offset = data.get("window_start_offset", 0) + data["in_frames"] - history
+            return build_dataset(dict(data, in_frames=history, window_start_offset=offset),
+                                 "train", latents=True, forecast_frames=data["supervised_steps"])
+        # Cover every memory length encountered by a 12-frame forecast.
+        return build_dataset(config["data_args"], "train", latents=True, forecast_frames=12)
     steps, _ = rollout_schedule(args)
     frames = steps[-1] if steps else (2 if float(args.get("rollout_weight", 0)) > 0 else None)
     return build_dataset(config["data_args"], "train", latents=True, forecast_frames=frames)

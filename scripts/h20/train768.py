@@ -23,16 +23,19 @@ from met_lfm.model import MeTLFM
 WORLDS = (2, 4, 6, 8)
 N_TRAIN, N_VAL, PARAMS = 51447, 13710, 133974288
 PARAMS_BY_HISTORY = {13: PARAMS, 6: PARAMS - 7 * 768}  # one frame embedding per input
+N_TRAIN_W3S6 = 48929
 N_TRAIN_12 = 46411
 N_VAL_12 = 12620
 BATCH, EFFECTIVE = 26, 408
 
 
 def shard_count(world, batch_size=BATCH):
+    if batch_size in (2, 4) and world == 2:
+        return EFFECTIVE // batch_size
     if batch_size == 34 and world == 2:
         return 12
     if batch_size != BATCH:
-        raise ValueError("Only the two-GPU rollout supports a 34-window microbatch")
+        raise ValueError("Microbatches of 2, 4 or 34 windows require two GPUs")
     return 18 if world == 6 else 16
 
 
@@ -152,16 +155,20 @@ class PlanMeT(MeTLFM):
     def rollout_vpred(self, history, future):
         """Score each true target, rolling history forward only with independent EMA samples."""
         losses = []
+        prefix = self.ema.encode_history(history)
         for k in range(12):
-            # Reuse the six-frame encoding for the FM score and all Euler evaluations.
-            prefix = self.ema.encode_history(history)
+            # Score the true target without writing it into the forecast state.
             def velocity(_, x, t):
                 return self.ema.predict_velocity(x, t, prefix)
             loss, _, _ = self._flow_step(history, future[:, k], velocity)
             losses.append(loss)
             if k < 11:
                 generated = self._euler(self.ema, prefix, torch.randn_like(history[:, -1]), self.sample_steps)
-                history = torch.cat((history[:, 1:], generated[:, None]), dim=1)
+                if self.persistent_memory:
+                    prefix = self.ema.advance_memory(generated, prefix)
+                else:
+                    history = torch.cat((history[:, 1:], generated[:, None]), dim=1)
+                    prefix = self.ema.encode_history(history)
         return torch.stack(losses)
 
     def validation_step(self, batch, batch_idx, dataloader_idx=0):
@@ -445,7 +452,7 @@ class Storage(Checkpoint):
                   f"reserved_GiB={reserved/2**30:.3f} process_MiB={own} "
                   f"pct={100*frac:.2f} basis={'NVML' if own is not None else 'reserved_peak'}",
                   flush=True)
-            if self.probe and trainer.world_size in (2, 4) and frac <= 0.80:
+            if self.probe and not pl_module.persistent_memory and trainer.world_size in (2, 4) and frac <= 0.80:
                 raise RuntimeError("Check GPU memory target before full training")
         if trainer.is_global_zero:
             wall = time.monotonic() - self.t0
@@ -485,7 +492,16 @@ def production_config(path):
     history = data["in_frames"]
     if history not in PARAMS_BY_HISTORY or data.get("window_start_offset", 0) != 13 - history:
         raise ValueError("Expected forecast origins aligned with the 13-frame baseline")
-    if history == 6 and steps:
+    if model.get("persistent_memory"):
+        if (history != 6 or data["out_frames"] != 1 or steps or t.get("swin_resume_checkpoint")
+                or t.get("warm_start_checkpoint") or t.get("resume_from_checkpoint")):
+            raise ValueError("Persistent MeT requires a fresh IN6 single-frame model")
+        plan = (model["patch_size"], data.get("memory_warmup_steps"), data.get("supervised_steps"))
+        if plan not in ((2, None, None), (1, 3, 6)):
+            raise ValueError("Expected Persistent PS2 or PS1 with three warmup and six supervised steps")
+        required.update(devices=2, batch_size=2 if model["patch_size"] == 1 else 4,
+                        monitor_metric="val_rollout_mse")
+    elif history == 6 and steps:
         if (model.get("window_size") != 8 or model.get("shift_size") != 4
                 or t.get("swin_resume_checkpoint") or t.get("monitor_metric") != "val_rollout_mse"):
             raise ValueError("Six-frame rollout requires fixed windows and 12-step validation")
@@ -533,6 +549,8 @@ def datasets(cfg):
     train = build_train_dataset(cfg)
     val = build_dataset(cfg["data_args"], "val", latents=True)
     expected = N_TRAIN_12 if train.out_frames == 12 else N_TRAIN
+    if "supervised_steps" in cfg["data_args"]:
+        expected = N_TRAIN_W3S6
     if (len(train), len(val)) != (expected, N_VAL):
         raise ValueError("SEVIR split sizes changed")
     return train, val
@@ -547,6 +565,11 @@ def rollout_dataset(cfg):
 
 def expected_params(cfg):
     count = PARAMS_BY_HISTORY[cfg["data_args"]["in_frames"]]
+    if cfg["model_args"].get("persistent_memory"):
+        count -= (cfg["data_args"]["in_frames"] - 1) * 768
+        if cfg["model_args"]["patch_size"] == 1:
+            # More spatial positions, smaller patch projection and velocity head.
+            count += (48**2 - 24**2) * 768 - (16 - 4) * (2 * 768 + 1)
     if cfg["model_args"].get("motion_aware_gru"):
         # Two independent offset heads (1x1, 3x3) and spatial gates (1x1).
         count += 2 * ((768 + 512 + 1) * 64 + (64 * 3 * 3 + 1) * 2 + (768 + 2 * 512 + 1))
@@ -565,14 +588,16 @@ def preflight(cfg):
     if (not cfg["train_args"].get("resume_from_checkpoint")
             and not Path(cfg["model_args"]["vae_checkpoint_path"]).is_file()):
         raise FileNotFoundError("Missing FlowCast AE")
-    train_frames = model.rollout_steps[-1] if model.rollout_steps else (2 if model.rollout_weight else 1)
-    checks = [(train, train_frames), (val, 1)]
+    train_frames = (model.supervised_steps or 12) if model.persistent_memory else (
+        model.rollout_steps[-1] if model.rollout_steps else (2 if model.rollout_weight else 1))
+    history = model.memory_warmup_steps + 1 if model.supervised_steps else model.in_frames
+    checks = [(train, history, train_frames), (val, model.in_frames, 1)]
     if rollout:
-        checks.append((rollout_dataset(cfg), 12))
-    for ds, frames in checks:
+        checks.append((rollout_dataset(cfg), model.in_frames, 12))
+    for ds, inputs, frames in checks:
         for i in (0, len(ds)//2, len(ds)-1):
             x, y = (torch.from_numpy(a) for a in ds[i])
-            assert x.shape == (model.in_frames,4,48,48) and y.shape == (frames,4,48,48)
+            assert x.shape == (inputs,4,48,48) and y.shape == (frames,4,48,48)
             assert torch.isfinite(x).all() and torch.isfinite(y).all()
     out = Path(cfg["train_args"]["output_dir"])
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -622,7 +647,9 @@ def run(cfg, world, rank, mode, out, pause_epoch=None):
             t.update(max_epochs=1, milestones=[])
     train, val = datasets(cfg)
     if cpu:
-        train, val = Subset(train, range(447)), Subset(val, range(42))
+        # Leave one window per shard in the final partial batch for persistent runs.
+        count = EFFECTIVE + shard_count(world, t["batch_size"]) if model_args.get("persistent_memory") else 447
+        train, val = Subset(train, range(count)), Subset(val, range(42))
     if mode == "probe":
         train, val = Subset(train, range(3*EFFECTIVE)), Subset(val, range(EFFECTIVE))
     model = PlanMeT(cfg["model_args"], cfg["data_args"])
@@ -630,7 +657,7 @@ def run(cfg, world, rank, mode, out, pause_epoch=None):
     model.n_train, model.n_val = len(train), len(val)
     params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     if not cpu and params != expected_params(cfg):
-        raise ValueError("Expected 134M architecture")
+        raise ValueError(f"Unexpected parameter count {params}, expected {expected_params(cfg)}")
     sig = signature_for(cfg, params, len(train), len(val))
     (out / "checkpoints").mkdir(parents=True, exist_ok=True)
     resume, meta = latest(out, sig)

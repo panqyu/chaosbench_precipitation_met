@@ -3,6 +3,7 @@
 import copy
 import math
 import random
+from functools import partial
 from pathlib import Path
 
 import lightning.pytorch as pl
@@ -119,13 +120,17 @@ class TokenMemory(nn.Module):
         nn.init.zeros_(self.readout.bias)
 
     def forward(
-        self, tokens: torch.Tensor, state: torch.Tensor | None
+        self, tokens: torch.Tensor, state: torch.Tensor | None, *, all_states=False
     ) -> tuple[torch.Tensor, torch.Tensor]:
         batch, time, patches, dim = tokens.shape
         sequences = self.input_norm(tokens).transpose(1, 2).reshape(batch * patches, time, dim)
         history, state = self._recur(sequences, state)
         memory = self.readout(self.state_norm(history))
         memory = memory.reshape(batch, patches, time, dim).transpose(1, 2)
+        if all_states:
+            # Each raw h_t initializes its own one-step query, in (batch, time, patch) order.
+            states = history.reshape(batch, patches, time, -1).transpose(1, 2)
+            state = states.reshape(1, batch * time * patches, -1)
         return tokens + memory, state
 
     def _recur(self, sequences, state):
@@ -196,6 +201,7 @@ class MeTVelocityNet(nn.Module):
         shift_size: int | list[int] = 0,
         drop_path_rate: float = 0.0,
         motion_aware_gru: bool = False,
+        persistent_memory: bool = False,
     ):
         super().__init__()
         if not 0 <= drop_path_rate < 1:
@@ -236,7 +242,9 @@ class MeTVelocityNet(nn.Module):
         patches = self.patch_grid**2
         self.patch_embed = nn.Linear(4 * patch_size**2, dim)
         self.spatial_embed = nn.Parameter(torch.empty(1, 1, patches, dim))
-        self.frame_embed = nn.Parameter(torch.empty(1, in_frames + 1, 1, dim))
+        self.persistent_memory = persistent_memory
+        # A stream has no fixed window index. Use one clean and one noisy role.
+        self.frame_embed = nn.Parameter(torch.empty(1, 2 if persistent_memory else in_frames + 1, 1, dim))
         nn.init.trunc_normal_(self.spatial_embed, std=0.02)
         nn.init.trunc_normal_(self.frame_embed, std=0.02)
 
@@ -265,11 +273,16 @@ class MeTVelocityNet(nn.Module):
         patches = patches.permute(0, 1, 3, 5, 2, 4, 6)
         tokens = self.patch_embed(patches.reshape(batch, time, grid**2, 4 * size**2))
         spatial = self.spatial_embed.to(dtype=tokens.dtype)
-        frame = self.frame_embed[:, start:start + time].to(dtype=tokens.dtype)
+        if self.persistent_memory:
+            frame = self.frame_embed[:, 1:] if start else self.frame_embed[:, :1]
+        else:
+            frame = self.frame_embed[:, start:start + time]
+        frame = frame.to(dtype=tokens.dtype)
         return tokens + spatial + frame
 
     def _run_blocks(
-        self, tokens: torch.Tensor, prefix: tuple[torch.Tensor, ...] | None = None
+        self, tokens: torch.Tensor, prefix: tuple[torch.Tensor, ...] | None = None, *,
+        target=False, all_states=False,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
         states = []
         for layer, spatial in enumerate(self.blocks, start=1):
@@ -277,9 +290,9 @@ class MeTVelocityNet(nn.Module):
             key = str(layer)
             if key in self.memory:
                 state = None if prefix is None else prefix[len(states)]
-                tokens, state = self.memory[key](tokens, state)
+                tokens, state = self.memory[key](tokens, state, all_states=all_states)
                 states.append(state)
-            if prefix is None and layer == self.memory_layers[-1]:
+            if not target and layer == self.memory_layers[-1]:
                 break
         return tokens, tuple(states)
 
@@ -290,6 +303,23 @@ class MeTVelocityNet(nn.Module):
         _, prefix = self._run_blocks(self._embed_frames(history, start=0))
         return prefix
 
+    def advance_memory(self, frame, prefix):
+        """Commit one completed latent, never the intermediate Euler states."""
+        _, states = self._run_blocks(self._embed_frames(frame[:, None], start=0), prefix)
+        return states
+
+    def predict_transitions(self, history, x_s, flow_time, *, warmup_steps=0):
+        """Teacher forcing: the query for frame t+1 sees clean frames through t only."""
+        prefix = None
+        if warmup_steps:
+            # Keep both GRU states, but discard detached BF16 weight casts before supervision.
+            with torch.no_grad():
+                _, prefix = self._run_blocks(self._embed_frames(history[:, :warmup_steps], start=0))
+            torch.clear_autocast_cache()
+            history = history[:, warmup_steps:]
+        _, prefixes = self._run_blocks(self._embed_frames(history, start=0), prefix, all_states=True)
+        return self.predict_velocity(x_s, flow_time, prefixes)
+
     def predict_velocity(
         self, x_s: torch.Tensor, flow_time: torch.Tensor, prefix: tuple[torch.Tensor, ...]
     ) -> torch.Tensor:
@@ -298,7 +328,7 @@ class MeTVelocityNet(nn.Module):
         angles = 1000.0 * flow_time.float()[:, None] * self.flow_frequencies.float()
         time_features = torch.cat((angles.cos(), angles.sin()), dim=-1)
         time_embed = self.flow_embed(time_features.to(dtype=self.flow_embed[0].weight.dtype))
-        tokens, _ = self._run_blocks(tokens + time_embed[:, None, None].to(tokens.dtype), prefix)
+        tokens, _ = self._run_blocks(tokens + time_embed[:, None, None].to(tokens.dtype), prefix, target=True)
 
         patches = self.velocity_head(tokens[:, 0])
         grid, size = self.patch_grid, self.patch_size
@@ -330,6 +360,16 @@ class MeTLFM(pl.LightningModule):
             raise ValueError("Expected fm_sigma >= 0, sample_steps >= 1, and 0 <= ema_decay < 1.")
 
         backbone = model_args.get("backbone", "met")
+        self.persistent_memory = model_args.get("persistent_memory", False)
+        if type(self.persistent_memory) is not bool:
+            raise ValueError("persistent_memory must be a boolean.")
+        self.memory_warmup_steps = data_args.get("memory_warmup_steps", 0)
+        self.supervised_steps = data_args.get("supervised_steps")
+        if "memory_warmup_steps" in data_args or "supervised_steps" in data_args:
+            if (not self.persistent_memory or type(self.memory_warmup_steps) is not int
+                    or self.memory_warmup_steps < 1 or type(self.supervised_steps) is not int
+                    or self.supervised_steps < 1):
+                raise ValueError("Expected persistent_memory with positive memory_warmup_steps and supervised_steps.")
         if backbone != "met" and model_args.get("motion_aware_gru"):
             raise ValueError("motion_aware_gru requires the MeT backbone.")
         self.c2ot_weight = float(model_args.get("c2ot_weight", 0))
@@ -340,6 +380,9 @@ class MeTLFM(pl.LightningModule):
         self.fourier_ap_weight = float(model_args.get("fourier_ap_weight", 0))
         self.rollout_weight = float(model_args.get("rollout_weight", 0))
         self.rollout_steps, self.rollout_probs = rollout_schedule(model_args)
+        if self.persistent_memory and (backbone != "met" or self.rollout_steps or self.rollout_weight
+                                       or self.fourier_ap_weight or self.c2ot_weight or model_args.get("motion_aware_gru")):
+            raise ValueError("persistent_memory requires plain MeT with per-transition FM supervision.")
         self.base_seed = 42
         weights = (self.fourier_ap_weight, self.rollout_weight)
         if not all(math.isfinite(w) and w >= 0 for w in weights):
@@ -366,6 +409,7 @@ class MeTLFM(pl.LightningModule):
                 shift_size=model_args.get("shift_size", 0),
                 drop_path_rate=float(model_args.get("drop_path_rate", 0.0)),
                 motion_aware_gru=model_args.get("motion_aware_gru", False),
+                persistent_memory=self.persistent_memory,
             )
         elif backbone == "looped_dit":
             self.velocity = LoopedDiTVelocityNet(
@@ -428,11 +472,24 @@ class MeTLFM(pl.LightningModule):
         supervise_exits=False, train_aux=False, batch_idx=0,
     ) -> torch.Tensor:
         history, future = batch
+        persistent = train_aux and self.persistent_memory
         rollout = train_aux and self.rollout_weight > 0
         stochastic = train_aux and self.rollout_steps
         frames = self.rollout_steps[-1] if stochastic else (2 if rollout else self.out_frames)
+        if persistent:
+            frames = self.supervised_steps or 12
+            if self.supervised_steps and history.shape[1] != self.memory_warmup_steps + 1:
+                raise ValueError("Expected the warmup frames followed by one supervised input.")
         if future.ndim != 5 or future.shape[1:] != (frames, 4, self.latent_size, self.latent_size):
             raise ValueError(f"Expected normalized target latents [B, {frames}, 4, H, W].")
+        if persistent:
+            # Draw independent FM times and noise for all adjacent pairs. Validation
+            # retains the baseline's single target after the full observed history.
+            sequence = torch.cat((history, future), dim=1)
+            targets = sequence[:, self.memory_warmup_steps + 1:].flatten(0, 1)
+            predict = partial(velocity.predict_transitions, warmup_steps=self.memory_warmup_steps)
+            loss, _, _ = self._flow_step(sequence[:, :-1], targets, predict)
+            return loss
         if stochastic:
             return self._pushforward_loss(history, future, batch_idx)
         target = future if self.out_frames > 1 else future[:, 0]
@@ -474,7 +531,7 @@ class MeTLFM(pl.LightningModule):
 
     def on_load_checkpoint(self, checkpoint):
         saved = (checkpoint.get("hyper_parameters") or {}).get("model_args", {})
-        for key in ("window_size", "shift_size", "c2ot_weight", "motion_aware_gru"):
+        for key in ("window_size", "shift_size", "c2ot_weight", "motion_aware_gru", "persistent_memory"):
             if saved.get(key, 0) != self.hparams.model_args.get(key, 0):
                 raise ValueError(f"Resume requires the same {key} as the training checkpoint.")
         if self.rollout_steps:
@@ -529,7 +586,7 @@ class MeTLFM(pl.LightningModule):
         generator: torch.Generator | None = None,
         use_ema: bool | None = None,
     ) -> torch.Tensor:
-        """Integrate each block jointly, sliding the history only between blocks."""
+        """Keep the prefix fixed during integration. Commit only completed forecasts."""
         steps = self.sample_steps if steps is None else steps
         if n_frames < 1 or steps < 1:
             raise ValueError("n_frames and steps must be positive.")
@@ -539,8 +596,8 @@ class MeTLFM(pl.LightningModule):
         net = self.ema if use_ema else self.velocity
 
         predictions = []
+        prefix = net.encode_history(history)
         for start in range(0, n_frames, self.out_frames):
-            prefix = net.encode_history(history)
             # Draw in lead order so paired single-frame and joint runs see the same noise.
             noise = [
                 torch.randn(history[:, -1].shape, device=history.device, dtype=history.dtype, generator=generator)
@@ -551,6 +608,10 @@ class MeTLFM(pl.LightningModule):
             block = x[:, None] if self.out_frames == 1 else x
             predictions.append(block)
             if start + self.out_frames < n_frames:
-                history = torch.cat((history, block), dim=1)[:, -self.in_frames:]
+                if self.persistent_memory:
+                    prefix = net.advance_memory(x, prefix)
+                else:
+                    history = torch.cat((history, block), dim=1)[:, -self.in_frames:]
+                    prefix = net.encode_history(history)
 
         return torch.cat(predictions, dim=1)[:, :n_frames]

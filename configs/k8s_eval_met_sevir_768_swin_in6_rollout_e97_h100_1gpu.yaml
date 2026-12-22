@@ -1,0 +1,122 @@
+# Pure Swin-MeT 6 帧 Rollout 第 97 轮 EMA。与单步第 251 轮使用相同的 SEVIR Test200 协议。
+# 直接在品高导入此 Job。读取已有的百轮训练配置，评估配置和指标写入独立目录。
+# kubectl create -f configs/k8s_eval_met_sevir_768_swin_in6_rollout_e97_h100_1gpu.yaml
+# kubectl -n qihou-namespace logs -f job/eval-met-sevir-768-swin-in6-rollout-e97-h100-1gpu
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: eval-met-sevir-768-swin-in6-rollout-e97-h100-1gpu
+  namespace: qihou-namespace
+  labels:
+    bingokube.bingosoft.net/tenant: bkt8wg83
+    job-name: eval-met-sevir-768-swin-in6-rollout-e97-h100-1gpu
+spec:
+  backoffLimit: 0
+  completionMode: NonIndexed
+  completions: 1
+  parallelism: 1
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      annotations:
+        bingokube-nvs.bingosoft.net/networkInterfaces: '{"networkInterface":[{"virtualNetworkId":"vn-57d96496","isDefaultGateway":true}]}'
+        bingomatrix.bingosoft.net/ai-device-type: container0:Device
+        bingomatrix.bingosoft.net/isRDMAHostModel: "true"
+        bingomatrix.bingosoft.net/vgpu-model-to-use: '[NVIDIA H100 80GB HBM3]'
+        bingomatrix.bingosoft.net/vgpu-type: full
+      labels:
+        bingokube.bingosoft.net/vnId-vn-57d96496: ""
+        job-name: eval-met-sevir-768-swin-in6-rollout-e97-h100-1gpu
+    spec:
+      containers:
+      - name: container0
+        image: registry.bingosoft.net/pytorch/pytorch:2.11.0-cuda12.8-mamba3-scipy-mpl
+        imagePullPolicy: IfNotPresent
+        command: [/bin/sh, -c]
+        workingDir: /workspace/share/code/precipitation/chaosbench_precipitation_met
+        env:
+        - name: PYTORCH_ALLOC_CONF
+          value: expandable_segments:True
+        - name: PYTHONUNBUFFERED
+          value: "1"
+        - name: OMP_NUM_THREADS
+          value: "1"
+        - name: BLOSC_NTHREADS
+          value: "1"
+        args:
+        - |
+          set -eu
+          ckpt=runs/met_sevir_768_swin_in6_rollout_resume100_h100_2gpu/checkpoints/best.ckpt
+          out=outputs/met_sevir_768_swin_in6_rollout_resume100_h100_2gpu/test200_best_e97
+          test -s "$ckpt" || { echo "Missing checkpoint: $ckpt" >&2; exit 1; }
+          python - "$ckpt" "$out" <<'PY'
+          import sys
+          from pathlib import Path
+
+          import torch
+          import yaml
+
+          from met_lfm.config import load_config
+
+          if torch.cuda.device_count() != 1 or "H100" not in torch.cuda.get_device_name(0):
+              raise SystemExit("Expected one H100 GPU")
+          ckpt, out = map(Path, sys.argv[1:])
+          state = torch.load(ckpt, map_location="cpu", weights_only=True, mmap=True)
+          # Lightning 的 epoch 从 0 开始，第 97 轮对应 96。
+          if (state.get("epoch"), state.get("global_step")) != (96, 11058):
+              raise SystemExit(f"Expected epoch 97 at global step 11058 in {ckpt}")
+          if not any(k.startswith("ema.") for k in state["state_dict"]):
+              raise SystemExit(f"Missing EMA weights in {ckpt}")
+
+          cfg = load_config("configs/met_sevir_768_swin_in6_rollout_resume100_h100_2gpu.yaml")
+          cfg.pop("train_args", None)
+          cfg["eval_args"] = dict(
+              output_dir=str(out.resolve()), device="cuda:0", split="test", limit_events=200,
+              use_ema=True, rollout=12, members=4, steps=10, batch_size=32,
+              num_workers=4, ae_chunk_size=2, seed=42,
+          )
+          out.mkdir(parents=True, exist_ok=True)
+          (out / "eval.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+          print(f"Test200 | epoch=97 global_step=11058 EMA | {ckpt}")
+          PY
+          exec python eval.py --config "$out/eval.yaml" --checkpoint "$ckpt"
+        resources:
+          limits:
+            cpu: "16"
+            memory: 128Gi
+            nvidia.com/vgpu: "1"
+            nvidia.com/vgpu-cores: "100"
+            nvidia.com/vgpu-mem: "81089"
+          requests:
+            cpu: "16"
+            memory: 128Gi
+            nvidia.com/vgpu: "1"
+            nvidia.com/vgpu-cores: "100"
+            nvidia.com/vgpu-mem: "81089"
+        volumeMounts:
+        - mountPath: /workspace
+          name: pvc-sqptxi
+        - mountPath: /workspace/data
+          name: hostpath-ciftfn
+        - mountPath: /workspace/tmp
+          name: hostpath-nmenbf
+        - mountPath: /dev/shm
+          name: shm-p8vsuj
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 30
+      volumes:
+      - name: pvc-sqptxi
+        persistentVolumeClaim:
+          claimName: panqy
+      - name: hostpath-ciftfn
+        hostPath:
+          path: /share/data
+          type: ""
+      - name: hostpath-nmenbf
+        hostPath:
+          path: /share/tmp
+          type: ""
+      - name: shm-p8vsuj
+        emptyDir:
+          medium: Memory
+          sizeLimit: 64Gi
