@@ -5,6 +5,7 @@ from unittest.mock import patch
 import torch
 import yaml
 
+from met_lfm.data import build_dataset, build_train_dataset
 from scripts.h20.train768 import (
     N_TRAIN_12, PlanMeT, WindowBatches, accumulation, expected_params, production_config,
 )
@@ -109,6 +110,41 @@ class PersistentMeTTest(unittest.TestCase):
         loss.backward()
         self.assertTrue(all(p.grad is not None and p.grad.isfinite().all() for p in net.parameters()))
 
+    def test_w3s6_validation_matches_training_objective(self):
+        model = PlanMeT(dict(self.model.hparams.model_args, patch_size=1),
+                        dict(in_frames=6, memory_warmup_steps=3, supervised_steps=6)).eval()
+        batch = self.history[:, :4], self.future[:, :6]
+        with torch.no_grad():
+            for memory in model.velocity.memory.values():
+                torch.nn.init.normal_(memory.readout.weight, std=0.1)
+            model.ema.load_state_dict(model.velocity.state_dict())
+            torch.manual_seed(41)
+            expected = model._flow_loss(batch, model.velocity, train_aux=True)
+            model.on_validation_epoch_start()
+            torch.manual_seed(41)
+            with (patch.object(model, "_batch_seed"),
+                  patch.object(model, "rollout_vpred", side_effect=AssertionError("unexpected rollout")),
+                  patch.object(model.ema, "predict_transitions", wraps=model.ema.predict_transitions) as predict):
+                model.validation_step(batch, 0)
+            predict.assert_called_once()
+            self.assertEqual(predict.call_args.kwargs["warmup_steps"], 3)
+            self.assertEqual(model.va_stats[1].item(), len(self.history))
+            torch.testing.assert_close((model.va_stats[0] / model.va_stats[1]).float(), expected)
+
+    def test_w3s6_train_and_validation_windows(self):
+        data = dict(in_frames=6, out_frames=1, window_start_offset=7,
+                    memory_warmup_steps=3, supervised_steps=6)
+        cfg = dict(model_args=dict(persistent_memory=True), data_args=data)
+        with patch("met_lfm.data.SEVIRDataset") as dataset:
+            build_train_dataset(cfg)
+            build_dataset(data, "val", latents=True)
+            for call, split in zip(dataset.call_args_list, ("train", "val"), strict=True):
+                self.assertEqual(call.args, (dict(data, in_frames=4, window_start_offset=9), split))
+                self.assertEqual(call.kwargs, dict(latents=True, forecast_frames=6))
+            self.assertEqual((data["in_frames"], data["window_start_offset"]), (6, 7))
+            build_dataset(data, "val", latents=True, forecast_frames=12)
+            dataset.assert_called_with(data, "val", latents=True, forecast_frames=12)
+
     def test_w3s6_h100_plan(self):
         root = Path(__file__).resolve().parents[1] / "configs"
         name = "met_sevir_768_swin_in6_ps1_persistent_w3s6_h100_2gpu"
@@ -117,6 +153,7 @@ class PersistentMeTTest(unittest.TestCase):
             model = PlanMeT(cfg["model_args"], cfg["data_args"])
         self.assertEqual(sum(p.numel() for p in model.velocity.parameters()), expected_params(cfg))
         self.assertEqual((model.velocity.patch_grid, model.memory_warmup_steps, model.supervised_steps), (48, 3, 6))
+        self.assertEqual(cfg["train_args"]["monitor_metric"], "val_loss")
         self.assertEqual(accumulation(2, cfg["train_args"]["batch_size"]), 102)
         job = yaml.safe_load((root / f"k8s_{name}.yaml").read_text(encoding="utf-8"))
         container = job["spec"]["template"]["spec"]["containers"][0]

@@ -31,9 +31,9 @@ data_args:
   event_type: [storm, random]
   date_train_before: '2019-01-01'
   date_val_before: '2019-06-01'
-  in_frames: 6  # 单步验证和 12 步滚动预报的真实历史长度
+  in_frames: 6  # 预报时使用 6 帧真实历史。
   window_start_offset: 7
-  # 仅训练时将起点后移 2 帧，以 4 帧输入和 6 帧目标保持首个预测时刻不变。
+  # 训练和验证均从下标 9 取 4+6 帧，首目标仍在下标 13。
   memory_warmup_steps: 3
   supervised_steps: 6
   out_frames: 1
@@ -51,7 +51,7 @@ train_args:
   precision: bf16-mixed
   max_epochs: 300
   effective_batch: 408
-  monitor_metric: val_rollout_mse  # EMA 自回归 12 时效，保留单步 val_loss。
+  monitor_metric: val_loss  # EMA 和训练共用 W3S6 真值监督，六步速度 MSE 等权平均。
   patience: 32
   checkpoint_interval: 2
   milestones: [100, 200, 300]

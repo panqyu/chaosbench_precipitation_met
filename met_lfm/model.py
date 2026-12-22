@@ -472,7 +472,8 @@ class MeTLFM(pl.LightningModule):
         supervise_exits=False, train_aux=False, batch_idx=0,
     ) -> torch.Tensor:
         history, future = batch
-        persistent = train_aux and self.persistent_memory
+        # Warmup runs score the same true-frame transitions with EMA at validation.
+        persistent = self.persistent_memory and (train_aux or self.supervised_steps is not None)
         rollout = train_aux and self.rollout_weight > 0
         stochastic = train_aux and self.rollout_steps
         frames = self.rollout_steps[-1] if stochastic else (2 if rollout else self.out_frames)
@@ -483,8 +484,7 @@ class MeTLFM(pl.LightningModule):
         if future.ndim != 5 or future.shape[1:] != (frames, 4, self.latent_size, self.latent_size):
             raise ValueError(f"Expected normalized target latents [B, {frames}, 4, H, W].")
         if persistent:
-            # Draw independent FM times and noise for all adjacent pairs. Validation
-            # retains the baseline's single target after the full observed history.
+            # Draw independent FM times and noise for all supervised adjacent pairs.
             sequence = torch.cat((history, future), dim=1)
             targets = sequence[:, self.memory_warmup_steps + 1:].flatten(0, 1)
             predict = partial(velocity.predict_transitions, warmup_steps=self.memory_warmup_steps)

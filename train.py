@@ -107,8 +107,8 @@ def main():
     if model.rollout_steps:
         if not args.resume_from_checkpoint:
             model.load_baseline_ema(train_args.get("warm_start_checkpoint"), output_dir)
-        if "patience" in train_args:
-            callbacks.append(EarlyStopping(monitor="val_loss", patience=train_args["patience"]))
+    if (model.rollout_steps or model.supervised_steps is not None) and "patience" in train_args:
+        callbacks.append(EarlyStopping(monitor="val_loss", patience=train_args["patience"]))
     trainer = pl.Trainer(
         default_root_dir=output_dir,
         accelerator=accelerator,

@@ -141,18 +141,20 @@ def build_train_dataset(config):
     args = config["model_args"]
     if args.get("persistent_memory"):
         data = config["data_args"]
-        if "supervised_steps" in data:
-            # Align the first supervised target with the IN6 forecast origin.
-            history = data["memory_warmup_steps"] + 1
-            offset = data.get("window_start_offset", 0) + data["in_frames"] - history
-            return build_dataset(dict(data, in_frames=history, window_start_offset=offset),
-                                 "train", latents=True, forecast_frames=data["supervised_steps"])
-        # Cover every memory length encountered by a 12-frame forecast.
-        return build_dataset(config["data_args"], "train", latents=True, forecast_frames=12)
+        # W3S6 uses the same loss window on both splits. The original persistent run uses 12 leads.
+        frames = None if "supervised_steps" in data else 12
+        return build_dataset(data, "train", latents=True, forecast_frames=frames)
     steps, _ = rollout_schedule(args)
     frames = steps[-1] if steps else (2 if float(args.get("rollout_weight", 0)) > 0 else None)
     return build_dataset(config["data_args"], "train", latents=True, forecast_frames=frames)
 
 
 def build_dataset(data_args, split, *, latents: bool, forecast_frames=None):
+    # Only the default latent loss windows use warmup. Explicit forecast requests keep IN6.
+    if (latents and split in ("train", "val") and forecast_frames is None
+            and "supervised_steps" in data_args):
+        history = data_args["memory_warmup_steps"] + 1
+        offset = data_args.get("window_start_offset", 0) + data_args["in_frames"] - history
+        data_args = dict(data_args, in_frames=history, window_start_offset=offset)
+        forecast_frames = data_args["supervised_steps"]
     return SEVIRDataset(data_args, split, latents=latents, forecast_frames=forecast_frames)

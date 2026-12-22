@@ -23,7 +23,7 @@ from met_lfm.model import MeTLFM
 WORLDS = (2, 4, 6, 8)
 N_TRAIN, N_VAL, PARAMS = 51447, 13710, 133974288
 PARAMS_BY_HISTORY = {13: PARAMS, 6: PARAMS - 7 * 768}  # one frame embedding per input
-N_TRAIN_W3S6 = 48929
+N_TRAIN_W3S6, N_VAL_W3S6 = 48929, 13165
 N_TRAIN_12 = 46411
 N_VAL_12 = 12620
 BATCH, EFFECTIVE = 26, 408
@@ -500,7 +500,7 @@ def production_config(path):
         if plan not in ((2, None, None), (1, 3, 6)):
             raise ValueError("Expected Persistent PS2 or PS1 with three warmup and six supervised steps")
         required.update(devices=2, batch_size=2 if model["patch_size"] == 1 else 4,
-                        monitor_metric="val_rollout_mse")
+                        monitor_metric="val_loss" if model["patch_size"] == 1 else "val_rollout_mse")
     elif history == 6 and steps:
         if (model.get("window_size") != 8 or model.get("shift_size") != 4
                 or t.get("swin_resume_checkpoint") or t.get("monitor_metric") != "val_rollout_mse"):
@@ -548,10 +548,11 @@ def production_config(path):
 def datasets(cfg):
     train = build_train_dataset(cfg)
     val = build_dataset(cfg["data_args"], "val", latents=True)
-    expected = N_TRAIN_12 if train.out_frames == 12 else N_TRAIN
     if "supervised_steps" in cfg["data_args"]:
-        expected = N_TRAIN_W3S6
-    if (len(train), len(val)) != (expected, N_VAL):
+        expected = N_TRAIN_W3S6, N_VAL_W3S6
+    else:
+        expected = (N_TRAIN_12 if train.out_frames == 12 else N_TRAIN), N_VAL
+    if (len(train), len(val)) != expected:
         raise ValueError("SEVIR split sizes changed")
     return train, val
 
@@ -591,7 +592,8 @@ def preflight(cfg):
     train_frames = (model.supervised_steps or 12) if model.persistent_memory else (
         model.rollout_steps[-1] if model.rollout_steps else (2 if model.rollout_weight else 1))
     history = model.memory_warmup_steps + 1 if model.supervised_steps else model.in_frames
-    checks = [(train, history, train_frames), (val, model.in_frames, 1)]
+    val_shape = (history, train_frames) if model.supervised_steps else (model.in_frames, 1)
+    checks = [(train, history, train_frames), (val, *val_shape)]
     if rollout:
         checks.append((rollout_dataset(cfg), model.in_frames, 12))
     for ds, inputs, frames in checks:
@@ -607,7 +609,7 @@ def preflight(cfg):
         raise FileNotFoundError(cfg["train_args"]["warm_start_checkpoint"])
     print(json.dumps(dict(params=params, train=len(train), val=len(val), in_frames=model.in_frames,
                      accumulations={w:accumulation(w, cfg["train_args"]["batch_size"])
-                                    for w in ((2,) if rollout else WORLDS)},
+                                    for w in ((2,) if rollout or model.persistent_memory else WORLDS)},
                      **({"val_rollout": N_VAL_12, "monitor": "val_rollout_mse"} if rollout else {}),
                      steps_per_epoch=math.ceil(len(train)/EFFECTIVE),
                      tail=len(train)%EFFECTIVE, next_epoch=(meta["epoch"]+1 if meta else 1),
@@ -674,7 +676,7 @@ def run(cfg, world, rank, mode, out, pause_epoch=None):
         model.load_baseline_ema(t["warm_start_checkpoint"], out)
 
     def loader(dataset, training):
-        # Preserve the single-step validation batches and their per-batch RNG across BS trials.
+        # Keep validation batches and their per-batch RNG fixed across training BS trials.
         sampler = WindowBatches(dataset, rank, world, t["seed"], training, t["batch_size"] if training else BATCH)
         return DataLoader(dataset, batch_sampler=sampler, num_workers=t["num_workers"],
                           pin_memory=not cpu, persistent_workers=t["num_workers"] > 0)
@@ -717,6 +719,8 @@ def main():
         preflight(cfg)
         return
     world, rank = int(os.environ["WORLD_SIZE"]), int(os.environ["LOCAL_RANK"])
+    if cfg["model_args"].get("persistent_memory") and world != 2:
+        parser.error("Persistent MeT requires two GPUs")
     if cfg["train_args"].get("monitor_metric") == "val_rollout_mse" and world != 2:
         parser.error("Six-frame rollout requires two GPUs")
     if cfg["train_args"].get("resume_from_checkpoint") and (args.mode != "train" or world != 2):
