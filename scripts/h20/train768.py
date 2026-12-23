@@ -24,18 +24,19 @@ WORLDS = (2, 4, 6, 8)
 N_TRAIN, N_VAL, PARAMS = 51447, 13710, 133974288
 PARAMS_BY_HISTORY = {13: PARAMS, 6: PARAMS - 7 * 768}  # one frame embedding per input
 N_TRAIN_W3S6, N_VAL_W3S6 = 48929, 13165
+PARAMS_W3S6_D512 = 71_854_596
 N_TRAIN_12 = 46411
 N_VAL_12 = 12620
 BATCH, EFFECTIVE = 26, 408
 
 
 def shard_count(world, batch_size=BATCH):
-    if batch_size in (2, 4) and world == 2:
+    if batch_size in (2, 4, 6) and world == 2:
         return EFFECTIVE // batch_size
     if batch_size == 34 and world == 2:
         return 12
     if batch_size != BATCH:
-        raise ValueError("Microbatches of 2, 4 or 34 windows require two GPUs")
+        raise ValueError("Microbatches of 2, 4, 6 or 34 windows require two GPUs")
     return 18 if world == 6 else 16
 
 
@@ -492,6 +493,13 @@ def production_config(path):
     history = data["in_frames"]
     if history not in PARAMS_BY_HISTORY or data.get("window_start_offset", 0) != 13 - history:
         raise ValueError("Expected forecast origins aligned with the 13-frame baseline")
+    if model["dim"] == 512:
+        # Only the four-GRU PS1 plan has been sized for D512.
+        architecture = dict(persistent_memory=True, patch_size=1, latent_size=48, num_heads=16,
+                            window_size=8, shift_size=4, memory_layers=[3, 6, 9, 12], memory_dim=768)
+        if any(model.get(k) != v for k, v in architecture.items()):
+            raise ValueError("Expected D512-H768 PS1 with GRUs at blocks 3, 6, 9, 12")
+        required.update(val_batch_size=6, cuda_memory_fraction=0.95)
     if model.get("persistent_memory"):
         if (history != 6 or data["out_frames"] != 1 or steps or t.get("swin_resume_checkpoint")
                 or t.get("warm_start_checkpoint") or t.get("resume_from_checkpoint")):
@@ -499,8 +507,10 @@ def production_config(path):
         plan = (model["patch_size"], data.get("memory_warmup_steps"), data.get("supervised_steps"))
         if plan not in ((2, None, None), (1, 3, 6)):
             raise ValueError("Expected Persistent PS2 or PS1 with three warmup and six supervised steps")
-        required.update(devices=2, batch_size=2 if model["patch_size"] == 1 else 4,
-                        monitor_metric="val_loss" if model["patch_size"] == 1 else "val_rollout_mse")
+        if model["patch_size"] == 1:
+            required.update(devices=2, batch_size=6 if model["dim"] == 512 else 2, monitor_metric="val_loss")
+        else:
+            required.update(devices=2, batch_size=4, monitor_metric="val_rollout_mse")
     elif history == 6 and steps:
         if (model.get("window_size") != 8 or model.get("shift_size") != 4
                 or t.get("swin_resume_checkpoint") or t.get("monitor_metric") != "val_rollout_mse"):
@@ -539,8 +549,8 @@ def production_config(path):
         required.update(max_epochs=50, patience=50, milestones=list(range(5, 51, 5)))
         if steps[-1] != 12 or not t.get("warm_start_checkpoint") or cfg["data_args"]["out_frames"] != 1:
             raise ValueError("Expected a 12-lead MeT fine-tuning plan with a baseline checkpoint.")
-    if (model["dim"] != 768 or model["depth"] != 18 or not model["use_ema"]
-            or not all(t[k] == v for k, v in required.items())):
+    if (model["dim"] not in (512, 768) or model["depth"] != 18 or not model["use_ema"]
+            or not all(t.get(k) == v for k, v in required.items())):
         raise ValueError("Unexpected production training plan")
     return cfg
 
@@ -565,6 +575,8 @@ def rollout_dataset(cfg):
 
 
 def expected_params(cfg):
+    if cfg["model_args"]["dim"] == 512:
+        return PARAMS_W3S6_D512
     count = PARAMS_BY_HISTORY[cfg["data_args"]["in_frames"]]
     if cfg["model_args"].get("persistent_memory"):
         count -= (cfg["data_args"]["in_frames"] - 1) * 768
@@ -637,14 +649,14 @@ def run(cfg, world, rank, mode, out, pause_epoch=None):
             model_args.update(depth=2 * len(window), memory_layers=list(range(2, 2 * len(window), 2)))
         else:
             model_args.update(depth=2, memory_layers=[1], patch_size=model_args["patch_size"] if window else 16)
-        t.update(precision="32-true", num_workers=0, accelerator="cpu", milestones=[2,4,6])
+        t.update(precision="32-true", num_workers=0, accelerator="cpu", milestones=[2,4,6], val_batch_size=BATCH)
     else:
         if torch.cuda.device_count() != world:
             raise RuntimeError("Visible devices and world size do not match")
         torch.cuda.set_device(rank)
         if not torch.cuda.is_bf16_supported():
             raise RuntimeError("BF16 not available")
-        torch.cuda.set_per_process_memory_fraction(0.84, rank)
+        torch.cuda.set_per_process_memory_fraction(t.get("cuda_memory_fraction", 0.84), rank)
         if mode == "probe":
             t.update(max_epochs=1, milestones=[])
     train, val = datasets(cfg)
@@ -677,7 +689,8 @@ def run(cfg, world, rank, mode, out, pause_epoch=None):
 
     def loader(dataset, training):
         # Keep validation batches and their per-batch RNG fixed across training BS trials.
-        sampler = WindowBatches(dataset, rank, world, t["seed"], training, t["batch_size"] if training else BATCH)
+        batch_size = t["batch_size"] if training else t.get("val_batch_size", BATCH)
+        sampler = WindowBatches(dataset, rank, world, t["seed"], training, batch_size)
         return DataLoader(dataset, batch_sampler=sampler, num_workers=t["num_workers"],
                           pin_memory=not cpu, persistent_workers=t["num_workers"] > 0)
 

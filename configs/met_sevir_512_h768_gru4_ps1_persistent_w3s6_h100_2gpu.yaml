@@ -1,0 +1,74 @@
+# Swin-MeT D512-H768 · PS1 · Persistent W3S6。双卡 H100，关闭激活重计算。
+# z1–z3 无梯度预热，z4–z9 更新记忆并监督 z5–z10 的速度。独立窗口从零状态开始。
+model_args:
+  latent_size: 48
+  patch_size: 1
+  # 48×48 token 网格，奇数层 W-MSA，偶数层 SW-MSA。全部 18 层使用窗口注意力。
+  window_size: 8
+  shift_size: 4
+  dim: 512
+  depth: 18
+  num_heads: 16
+  memory_layers: [3, 6, 9, 12]
+  memory_dim: 768
+  persistent_memory: true  # 真实帧写入训练记忆，推理时只追加积分完成的预测。
+  fm_sigma: 0.01
+  sample_steps: 10
+  learning_rate: 0.0001
+  weight_decay: 0.01
+  drop_path_rate: 0.2
+  use_ema: true
+  ema_decay: 0.999
+  vae_checkpoint_path: /workspace/share/code/precipitation/chaosbench_precipitation_nowcasting/checkpoints/flowcast/ae_early_stopping_model.pt
+
+data_args:
+  zarr_root: /workspace/data/sevir/sevir-data-zarr
+  latent_store: vil_latent
+  event_timestamps_path: ../assets/sevir/event_timestamps.json
+  vil_missing_path: ../assets/sevir/event_vil_missing.json
+  latent_stats_path: ../assets/sevir/flowcast_latent_stats.json
+  vil_missing_threshold: 0.01
+  event_type: [storm, random]
+  date_train_before: '2019-01-01'
+  date_val_before: '2019-06-01'
+  in_frames: 6  # 预报时使用 6 帧真实历史。
+  window_start_offset: 7
+  # 训练和验证均从下标 9 取 4+6 帧，首目标仍在下标 13。
+  memory_warmup_steps: 3
+  supervised_steps: 6
+  out_frames: 1
+  stride:
+    storm: 4
+    random: 12
+
+train_args:
+  seed: 42
+  output_dir: /workspace/share/code/precipitation/chaosbench_precipitation_met/runs/met_sevir_512_h768_gru4_ps1_persistent_w3s6_h100_2gpu
+  batch_size: 6  # 双卡 × 每卡 6 个窗口 × 累积 34 次 = 408。尾批 377 个窗口按实际数量加权。
+  val_batch_size: 6
+  cuda_memory_fraction: 0.95
+  num_workers: 4
+  accelerator: gpu
+  devices: 2
+  precision: bf16-mixed
+  max_epochs: 300
+  effective_batch: 408
+  monitor_metric: val_loss  # EMA 和训练共用 W3S6 真值监督，六步速度 MSE 等权平均。
+  patience: 32
+  checkpoint_interval: 2
+  milestones: [100, 200, 300]
+  gradient_clip_val: 1.0
+
+eval_args:  # 仅供后续独立评估使用，预训练和短测均不做 rollout。
+  output_dir: ../outputs/met_sevir_512_h768_gru4_ps1_persistent_w3s6_h100_2gpu/test200_best
+  device: cuda:0
+  split: test
+  limit_events: 200
+  use_ema: true
+  rollout: 12
+  members: 4
+  steps: 10
+  batch_size: 8
+  num_workers: 4
+  ae_chunk_size: 2
+  seed: 42

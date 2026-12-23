@@ -1,0 +1,93 @@
+# 正式训练。最多 300 轮，按 val_loss 选优。再次提交时从本实验最新兼容断点恢复。
+# 两张 H100 80GB。提交前将本组配置、met_lfm 和 scripts/h20 同步到 workingDir。
+# kubectl create -f configs/k8s_met_sevir_512_h768_gru4_ps1_persistent_w3s6_h100_2gpu.yaml
+# kubectl -n qihou-namespace logs -f job/met-sevir-512-h768-gru4-ps1-persistent-w3s6-h100-2gpu
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: met-sevir-512-h768-gru4-ps1-persistent-w3s6-h100-2gpu
+  namespace: qihou-namespace
+  labels:
+    bingokube.bingosoft.net/tenant: bkt8wg83
+    job-name: met-sevir-512-h768-gru4-ps1-persistent-w3s6-h100-2gpu
+spec:
+  backoffLimit: 0
+  completionMode: NonIndexed
+  completions: 1
+  parallelism: 1
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      annotations:
+        bingokube-nvs.bingosoft.net/networkInterfaces: '{"networkInterface":[{"virtualNetworkId":"vn-57d96496","isDefaultGateway":true}]}'
+        bingomatrix.bingosoft.net/ai-device-type: container0:Device
+        bingomatrix.bingosoft.net/isRDMAHostModel: "true"
+        bingomatrix.bingosoft.net/vgpu-model-to-use: '[NVIDIA H100 80GB HBM3]'
+        bingomatrix.bingosoft.net/vgpu-type: full
+      labels:
+        bingokube.bingosoft.net/vnId-vn-57d96496: ""
+        job-name: met-sevir-512-h768-gru4-ps1-persistent-w3s6-h100-2gpu
+    spec:
+      containers:
+      - name: container0
+        image: registry.bingosoft.net/pytorch/pytorch:2.11.0-cuda12.8-mamba3-scipy-mpl
+        imagePullPolicy: IfNotPresent
+        command: ["/bin/bash", "-c"]
+        workingDir: /workspace/share/code/precipitation/chaosbench_precipitation_met
+        env:
+        - name: MET_CONFIG
+          value: configs/met_sevir_512_h768_gru4_ps1_persistent_w3s6_h100_2gpu.yaml
+        args:
+        - |
+          set -euo pipefail
+          export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1}"
+          run_dir="$PWD/runs/met_sevir_512_h768_gru4_ps1_persistent_w3s6_h100_2gpu"
+          mkdir -p "$run_dir"
+          exec > >(tee -a "$run_dir/console.log") 2>&1
+          echo "H100 output: $run_dir"
+          python -c 'import torch; assert torch.cuda.device_count() == 2 and all("H100" in torch.cuda.get_device_name(i) for i in range(2)), "Expected two H100 GPUs"'
+          # 兼容 Windows 同步的 CRLF，保留 $0 供启动器定位仓库。
+          launcher=scripts/h20/run768.sh
+          test -r "$launcher" || { echo "Missing $PWD/$launcher" >&2; exit 1; }
+          script=$(tr -d '\r' < "$launcher")
+          exec bash -c "$script" "$launcher" start
+        resources:
+          limits:
+            cpu: "48"
+            memory: 256Gi
+            nvidia.com/vgpu: "2"
+            nvidia.com/vgpu-cores: "200"
+            nvidia.com/vgpu-mem: "162178"
+          requests:
+            cpu: "48"
+            memory: 256Gi
+            nvidia.com/vgpu: "2"
+            nvidia.com/vgpu-cores: "200"
+            nvidia.com/vgpu-mem: "162178"
+        volumeMounts:
+        - mountPath: /workspace
+          name: pvc-sqptxi
+        - mountPath: /workspace/data
+          name: hostpath-ciftfn
+        - mountPath: /workspace/tmp
+          name: hostpath-nmenbf
+        - mountPath: /dev/shm
+          name: shm-p8vsuj
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 30
+      volumes:
+      - name: pvc-sqptxi
+        persistentVolumeClaim:
+          claimName: panqy
+      - name: hostpath-ciftfn
+        hostPath:
+          path: /share/data
+          type: ""
+      - name: hostpath-nmenbf
+        hostPath:
+          path: /share/tmp
+          type: ""
+      - name: shm-p8vsuj
+        emptyDir:
+          medium: Memory
+          sizeLimit: 64Gi

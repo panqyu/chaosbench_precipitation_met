@@ -1,0 +1,145 @@
+# 双卡 H100 独立短测，训练单卡 BS 上限 7，关闭激活重计算，验证 BS=6。
+# 仅 3 次更新和 408 个验证窗口，不保存断点。显存不足即退出，不重试、不降 BS。
+# 复用已完成 BS=6 短测的服务器代码及模型配置，临时入口和日志仅写入 runs/probes/。
+# kubectl create -f configs/k8s_probe_bs7_off_met_sevir_512_h768_gru4_ps1_persistent_w3s6_h100_2gpu.yaml
+# kubectl -n qihou-namespace logs -f job/probe-met-d512-h768-gru4-ps1-w3s6-h100-2gpu-bs7-off
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: probe-met-d512-h768-gru4-ps1-w3s6-h100-2gpu-bs7-off
+  namespace: qihou-namespace
+  labels:
+    bingokube.bingosoft.net/tenant: bkt8wg83
+    job-name: probe-met-d512-h768-gru4-ps1-w3s6-h100-2gpu-bs7-off
+spec:
+  backoffLimit: 0
+  completionMode: NonIndexed
+  completions: 1
+  parallelism: 1
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      annotations:
+        bingokube-nvs.bingosoft.net/networkInterfaces: '{"networkInterface":[{"virtualNetworkId":"vn-57d96496","isDefaultGateway":true}]}'
+        bingomatrix.bingosoft.net/ai-device-type: container0:Device
+        bingomatrix.bingosoft.net/isRDMAHostModel: "true"
+        bingomatrix.bingosoft.net/vgpu-model-to-use: '[NVIDIA H100 80GB HBM3]'
+        bingomatrix.bingosoft.net/vgpu-type: full
+      labels:
+        bingokube.bingosoft.net/vnId-vn-57d96496: ""
+        job-name: probe-met-d512-h768-gru4-ps1-w3s6-h100-2gpu-bs7-off
+    spec:
+      containers:
+      - name: container0
+        image: registry.bingosoft.net/pytorch/pytorch:2.11.0-cuda12.8-mamba3-scipy-mpl
+        imagePullPolicy: IfNotPresent
+        command: ["/bin/bash", "-c"]
+        workingDir: /workspace/share/code/precipitation/chaosbench_precipitation_met
+        env:
+        - name: MET_CONFIG
+          value: configs/met_sevir_512_h768_gru4_ps1_persistent_w3s6_h100_2gpu.yaml
+        args:
+        - |
+          set -euo pipefail
+          export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1}"
+          export PYTHONUNBUFFERED=1 PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+          export BLOSC_NTHREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+          export TORCH_NCCL_ASYNC_ERROR_HANDLING=1 PYTORCH_ALLOC_CONF=expandable_segments:True
+          mkdir -p runs/probes
+          out=$(mktemp -d "$PWD/runs/probes/w3s6-h100-2gpu-bs7-off.XXXXXXXX")
+          exec > >(tee -a "$out/console.log") 2>&1
+          echo "H100 BS7 OFF output: $out"
+          python -c 'import torch; assert torch.cuda.device_count() == 2 and all("H100" in torch.cuda.get_device_name(i) for i in range(2)), "Expected two H100 GPUs"'
+
+          # 仅在该短测进程内扩展分批规则，复用原始 WindowBatches、损失加权及 probe 训练流程。
+          cat > "$out/probe.py" <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          import yaml
+          from scripts.h20 import train768 as plan
+
+          out = Path(__file__).resolve().parent
+          snapshot = out / "probe.yaml"
+          base_shards = plan.shard_count
+
+          def probe_shards(world, batch_size=plan.BATCH):
+              if world == 2 and batch_size == 7:
+                  return 60  # 408 = 48 × 7 + 12 × 6，每卡累积 30 次。
+              return base_shards(world, batch_size)
+
+          plan.shard_count = probe_shards
+
+          if sys.argv[1] == "check":
+              cfg = plan.production_config(os.environ["MET_CONFIG"])
+              t = cfg["train_args"]
+              if cfg["model_args"]["dim"] != 512 or cfg["data_args"].get("supervised_steps") != 6:
+                  raise ValueError("Expected D512-H768 PS1 Persistent W3S6")
+              # W3S6 真值监督路径默认关闭激活重计算。保留原验证 BS=6 和 0.95 显存限制。
+              t.update(batch_size=7, output_dir=str(out), max_epochs=1, milestones=[])
+              plan.preflight(cfg)
+              snapshot.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf8")
+              print("BS7 OFF: train_bs=6/7 val_bs=6 accumulation=30 effective_batch=408 "
+                    "activation_checkpointing=off updates=3 train_windows=1224 val_windows=408")
+          elif sys.argv[1] == "probe":
+              cfg = plan.load_config(snapshot)
+              plan.run(cfg, int(os.environ["WORLD_SIZE"]), int(os.environ["LOCAL_RANK"]), "probe", out / "probe")
+          PY
+
+          CUDA_VISIBLE_DEVICES="" python "$out/probe.py" check
+          export H20_SEGMENT=bs7-off
+          port=$(python -c 'import socket; s=socket.socket(); s.bind(("localhost", 0)); print(s.getsockname()[1])')
+          python -m torch.distributed.run --nnodes=1 --nproc-per-node=2 --max-restarts=0 \
+            --master-addr=localhost --master-port="$port" "$out/probe.py" probe
+
+          # 与 BS=6 日志用同一口径，剔除首次更新的初始化开销。
+          python - "$out/probe/events.jsonl" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf8") as f:
+              updates = [row["elapsed"] for row in map(json.loads, f) if row["event"] == "progress"]
+          first, _, last = updates
+          print(f"BS7 OFF: updates 2-3 = {(last-first)/2:.3f} s/update, {816/(last-first):.2f} windows/s")
+          PY
+        resources:
+          limits:
+            cpu: "48"
+            memory: 256Gi
+            nvidia.com/vgpu: "2"
+            nvidia.com/vgpu-cores: "200"
+            nvidia.com/vgpu-mem: "162178"
+          requests:
+            cpu: "48"
+            memory: 256Gi
+            nvidia.com/vgpu: "2"
+            nvidia.com/vgpu-cores: "200"
+            nvidia.com/vgpu-mem: "162178"
+        volumeMounts:
+        - mountPath: /workspace
+          name: pvc-sqptxi
+        - mountPath: /workspace/data
+          name: hostpath-ciftfn
+        - mountPath: /workspace/tmp
+          name: hostpath-nmenbf
+        - mountPath: /dev/shm
+          name: shm-p8vsuj
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 30
+      volumes:
+      - name: pvc-sqptxi
+        persistentVolumeClaim:
+          claimName: panqy
+      - name: hostpath-ciftfn
+        hostPath:
+          path: /share/data
+          type: ""
+      - name: hostpath-nmenbf
+        hostPath:
+          path: /share/tmp
+          type: ""
+      - name: shm-p8vsuj
+        emptyDir:
+          medium: Memory
+          sizeLimit: 64Gi

@@ -160,6 +160,38 @@ class PersistentMeTTest(unittest.TestCase):
         self.assertEqual(container["env"][0]["value"], f"configs/{name}.yaml")
         self.assertEqual(container["resources"]["limits"]["nvidia.com/vgpu"], "2")
 
+    def test_d512_w3s6_h100_jobs(self):
+        root = Path(__file__).resolve().parents[1] / "configs"
+        name = "met_sevir_512_h768_gru4_ps1_persistent_w3s6_h100_2gpu"
+        cfg = production_config(root / f"{name}.yaml")
+        t = cfg["train_args"]
+        with torch.device("meta"):
+            model = PlanMeT(cfg["model_args"], cfg["data_args"])
+        self.assertEqual((model.velocity.dim, model.velocity.memory_layers), (512, (3, 6, 9, 12)))
+        self.assertEqual((model.velocity.patch_grid, model.memory_warmup_steps, model.supervised_steps), (48, 3, 6))
+        self.assertEqual(sum(p.numel() for p in model.velocity.parameters()), expected_params(cfg))
+        self.assertEqual(expected_params(cfg), 71_854_596)
+        self.assertEqual((t["monitor_metric"], t["cuda_memory_fraction"]), ("val_loss", 0.95))
+        self.assertEqual((t["batch_size"], t["val_batch_size"]), (6, 6))
+        self.assertEqual(accumulation(2, t["batch_size"]), 34)
+        for count in (48929, 13165, 3 * 408, 408):
+            ranks = [WindowBatches(range(count), i, 2, 42, False, 6) for i in range(2)]
+            batches = [batch for pair in zip(*ranks, strict=True) for batch in pair]
+            self.assertEqual([i for batch in batches for i in batch], list(range(count)))
+            self.assertTrue(all(0 < len(batch) <= 6 for batch in batches))
+            self.assertEqual(sum(map(len, batches[:68])), 408)
+
+        for prefix, action in (("", "start"), ("probe_", "probe")):
+            job = yaml.safe_load((root / f"k8s_{prefix}{name}.yaml").read_text(encoding="utf-8"))
+            self.assertEqual(job["metadata"]["name"], (prefix + name).replace("_", "-"))
+            container = job["spec"]["template"]["spec"]["containers"][0]
+            for key in ("requests", "limits"):
+                self.assertEqual(container["resources"][key]["nvidia.com/vgpu"], "2")
+            self.assertEqual(container["env"][0]["value"], f"configs/{name}.yaml")
+            command = container["args"][0].strip()
+            self.assertTrue(command.endswith(f'"$launcher" {action}'))
+            self.assertEqual("runs/probes/" in command, action == "probe")
+
     def test_production_plan(self):
         root = Path(__file__).resolve().parents[1]
         name = "met_sevir_768_swin_in6_persistent_h100_2gpu"
