@@ -1,1 +1,2 @@
 epoch,global_step,train_loss_epoch,val_loss_epoch,world_size,train_s,val_s,wall_s,wait_count
+1,120,0.8288097381591797,1.4913569688796997,4,1875.271,177.241,2060.922,0

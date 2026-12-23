@@ -1,11 +1,12 @@
 # Persistent Swin-MeT 训练进度 · D512-H768 · W3S6
 
-**验证中　·　第 1 / 300 轮**　　4 卡　　12-23 11:27 北京时间
+**训练中　·　第 2 / 300 轮**　　4 卡　　12-23 11:28 北京时间
 
-- 本轮完成 **120 / 120** 步，累计 **120 / 36,000** 步
-- 首轮验证完成后显示训练损失和验证损失。
+- 本轮完成 **1 / 120** 步，累计 **121 / 36,000** 步，最近 1 轮平均每轮 34 分 21 秒
+- 第 1 轮训练损失 **0.828810**，验证损失 **1.491357**
+- 最低验证损失 **1.491357**（第 1 轮），早停计数 0 / 32
 
-![第 1 轮已完成 120 步](loss_curves.png)
+![前 1 轮训练与验证损失，最低验证损失出现在第 1 轮](loss_curves.png)
 
 [逐轮指标 CSV](metrics.csv)　·　[基础代码](https://github.com/panqyu/chaosbench_precipitation_met/tree/634bed730c4d6de67be712b3deeff81f746fd0d9)　·　[上一组 in6 训练](https://github.com/panqyu/chaosbench_precipitation_met/tree/met-swin-in6-progress#readme)
 
