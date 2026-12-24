@@ -1,0 +1,45 @@
+# SimVP v1 官方 main.py 默认宽度和深度。共享权重递推两块，12 帧联合 MSE，Adam + OneCycleLR。
+# SEVIR VIL 6→12，起报时刻与 Persistent Swin-MeT W3S6 对齐。
+model_args:
+  backbone: simvp
+  simvp_args: {hid_S: 64, hid_T: 256, N_S: 4, N_T: 8}
+  learning_rate: 0.01  # OneCycleLR 的峰值。
+
+data_args:
+  zarr_root: /workspace/data/sevir/sevir-data-zarr
+  latent_store: vil_latent
+  latent_stats_path: ../assets/sevir/flowcast_latent_stats.json
+  event_timestamps_path: ../assets/sevir/event_timestamps.json
+  vil_missing_path: ../assets/sevir/event_vil_missing.json
+  vil_missing_threshold: 0.01
+  event_type: [storm, random]
+  date_train_before: '2019-01-01'
+  date_val_before: '2019-06-01'
+  in_frames: 6
+  window_start_offset: 7
+  out_frames: 12
+  stride: {storm: 4, random: 12}
+
+train_args:
+  seed: 1
+  output_dir: ../runs/simvp_v1_in6
+  accelerator: gpu
+  devices: 1
+  precision: bf16-mixed
+  batch_size: 8  # 每卡微批，H100 80 GB。
+  accumulate_grad_batches: 2  # 有效批量 16。
+  log_cuda_memory: true
+  num_workers: 4
+  max_epochs: 100
+  gradient_clip_val: 0.0
+
+eval_args:
+  output_dir: ../outputs/simvp_v1_in6/test200_best
+  device: auto
+  split: test
+  limit_events: 200
+  rollout: 12
+  members: 1
+  batch_size: 8
+  num_workers: 4
+  seed: 42

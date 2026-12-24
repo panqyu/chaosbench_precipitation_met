@@ -1,0 +1,46 @@
+# 官方 earthformer_sevir_v1。MSE + AdamW，20% 预热再余弦衰减，按验证 CSI 最大值选优。
+# SEVIR VIL 6→12，起报时刻与 Persistent Swin-MeT W3S6 对齐。
+model_args:
+  backbone: earthformer
+  learning_rate: 0.001
+
+data_args:
+  zarr_root: /workspace/data/sevir/sevir-data-zarr
+  latent_store: vil_latent
+  latent_stats_path: ../assets/sevir/flowcast_latent_stats.json
+  event_timestamps_path: ../assets/sevir/event_timestamps.json
+  vil_missing_path: ../assets/sevir/event_vil_missing.json
+  vil_missing_threshold: 0.01
+  event_type: [storm, random]
+  date_train_before: '2019-01-01'
+  date_val_before: '2019-06-01'
+  in_frames: 6
+  window_start_offset: 7
+  out_frames: 12
+  stride: {storm: 4, random: 12}
+
+train_args:
+  seed: 0
+  output_dir: ../runs/earthformer_in6_csi
+  accelerator: gpu
+  devices: 1
+  precision: bf16-mixed
+  batch_size: 16  # 每卡微批，H100 80 GB。
+  accumulate_grad_batches: 2  # 有效批量 32。
+  log_cuda_memory: true
+  num_workers: 4
+  max_epochs: 100
+  monitor_metric: val_csi
+  patience: 20
+  gradient_clip_val: 1.0
+
+eval_args:
+  output_dir: ../outputs/earthformer_in6_csi/test200_best
+  device: auto
+  split: test
+  limit_events: 200
+  rollout: 12
+  members: 1
+  batch_size: 8
+  num_workers: 4
+  seed: 42

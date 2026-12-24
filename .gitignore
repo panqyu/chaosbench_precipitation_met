@@ -12,3 +12,4 @@ checkpoints/
 # Local data, environments, checkpoints and machine-specific configuration
 .sevir/
 *.local.yaml
+met_lfm/_upstream/

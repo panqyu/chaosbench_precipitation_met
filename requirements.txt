@@ -6,3 +6,4 @@ scipy>=1.10
 PyYAML>=6
 zarr>=2.18,<3
 h5py>=3.8,<4
+einops>=0.6

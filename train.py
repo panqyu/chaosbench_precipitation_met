@@ -1,4 +1,4 @@
-"""Train a latent flow velocity backbone on precomputed SEVIR VIL latents."""
+"""Train a latent flow model or a deterministic SEVIR pixel baseline."""
 
 import argparse
 import sys
@@ -12,6 +12,7 @@ from lightning.pytorch.utilities.rank_zero import rank_zero_only
 import torch
 from torch.utils.data import ConcatDataset, DataLoader, RandomSampler
 
+from met_lfm.baselines import PIXEL_MODELS, PixelForecast, pixel_training_data
 from met_lfm.config import load_config
 from met_lfm.data import build_dataset, build_train_dataset
 from met_lfm.model import MeTLFM
@@ -29,12 +30,35 @@ class ProgressCSVLogger(CSVLogger):
             print(f"[{timestamp}] step={step} {fields}", flush=True)
 
 
+class CudaMemoryLog(pl.Callback):
+    """Report the peak after optimizer state initialization and the next full update."""
+    def on_train_epoch_start(self, trainer, pl_module):
+        if pl_module.device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(pl_module.device)
+
+    def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
+        device = pl_module.device
+        if device.type != "cuda" or batch_idx + 1 != 2 * trainer.accumulate_grad_batches:
+            return
+        print(f"TRAIN_MEMORY epoch={trainer.current_epoch + 1} batch={len(batch[0])} "
+              f"accumulation={trainer.accumulate_grad_batches} "
+              f"peak_GiB={torch.cuda.max_memory_allocated(device)/2**30:.2f} "
+              f"reserved_GiB={torch.cuda.max_memory_reserved(device)/2**30:.2f}", flush=True)
+
+
 def build_loaders(config, **loader_args):
     data_args = config["data_args"]
-    train_set = build_train_dataset(config)
-    val_set = build_dataset(data_args, "val", latents=True)
+    backbone = config.get("model_args", {}).get("backbone", "met")
+    if backbone in PIXEL_MODELS and data_args.get("include_val_test_in_train"):
+        raise ValueError("Baseline training must use the train split only.")
+    if backbone in PIXEL_MODELS:
+        train_set = pixel_training_data(data_args, "train")
+        val_set = pixel_training_data(data_args, "val")
+    else:
+        train_set = build_train_dataset(config)
+        val_set = build_dataset(data_args, "val", latents=True)
     if not len(train_set) or not len(val_set):
-        raise ValueError("Training requires nonempty SEVIR train and validation latent splits.")
+        raise ValueError("Training requires nonempty SEVIR train and validation splits.")
     print(f"SEVIR windows: train={len(train_set)}, val={len(val_set)}")
     sampler = None
     if data_args.get("include_val_test_in_train") is True:
@@ -86,17 +110,25 @@ def main():
     train_loader, val_loader = build_loaders(config, **loader_args)
 
     joint = model_args.get("backbone") == "looped_dit" and data_args.get("out_frames") == 12
+    pixel = model_args.get("backbone") in PIXEL_MODELS
+    monitor = train_args.get("monitor_metric", "val_loss") if pixel else "val_loss"
+    mode = "max" if monitor == "val_csi" else "min"
     checkpoint = ModelCheckpoint(
         dirpath=output_dir / "checkpoints",
-        filename="{epoch:03d}-{step}-{val_loss:.5f}",
+        filename="{epoch:03d}-{step}-{" + monitor + ":.5f}",
         auto_insert_metric_name=False,
-        monitor="val_loss",
-        mode="min",
+        monitor=monitor,
+        mode=mode,
         save_last=not joint,
     )
-    model = MeTLFM(model_args, data_args)
-    model.base_seed = train_args.get("seed", 42)
+    if pixel:
+        model = PixelForecast(model_args, data_args, monitor_metric=monitor)
+    else:
+        model = MeTLFM(model_args, data_args)
+        model.base_seed = train_args.get("seed", 42)
     callbacks = [checkpoint]
+    if train_args.get("log_cuda_memory"):
+        callbacks.append(CudaMemoryLog())
     if joint:
         # Paired evaluation needs the same final epoch even when val_loss stops improving.
         latest = ModelCheckpoint(
@@ -104,15 +136,16 @@ def main():
             monitor=None, every_n_epochs=1, enable_version_counter=False,
         )
         callbacks.append(latest)
-    if model.rollout_steps:
+    if not pixel and model.rollout_steps:
         if not args.resume_from_checkpoint:
             model.load_baseline_ema(train_args.get("warm_start_checkpoint"), output_dir)
-    if (model.rollout_steps or model.supervised_steps is not None) and "patience" in train_args:
-        callbacks.append(EarlyStopping(monitor="val_loss", patience=train_args["patience"]))
+    if "patience" in train_args and (pixel or model.rollout_steps or model.supervised_steps is not None):
+        callbacks.append(EarlyStopping(monitor=monitor, mode=mode, patience=train_args["patience"]))
     trainer = pl.Trainer(
         default_root_dir=output_dir,
         accelerator=accelerator,
         devices=train_args.get("devices", 1),
+        accumulate_grad_batches=train_args.get("accumulate_grad_batches", 1),
         precision=args.precision or train_args.get("precision", "32-true"),
         max_epochs=train_args.get("max_epochs", 100),
         max_steps=args.max_steps if args.max_steps is not None else -1,

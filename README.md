@@ -1,5 +1,7 @@
 # ChaosBench · SEVIR 降水临近预报
 
+**Persistent Swin-MeT W3S6（6→12）** 的 [基线与重训方案](docs/in6_baselines.md) 覆盖 ConvLSTM（2015）、SimVP v1 和 Earthformer。以下 13 帧历史的实验使用另一套输入协议。
+
 给定 13 帧历史雷达观测，预测未来 5–60 分钟、间隔 5 分钟的 VIL 序列。MeT 逐帧生成，Looped-DiT 支持逐帧生成和 12 帧联合生成。
 
 | 速度骨干 | 历史信息如何参与预测 | 配置 |

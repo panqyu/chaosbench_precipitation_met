@@ -1,6 +1,7 @@
-"""Evaluate single-frame or joint latent flow ensembles on original SEVIR VIL."""
+"""Evaluate latent flow ensembles and pixel baselines on original SEVIR VIL."""
 
 import argparse
+import hashlib
 import json
 import os
 import time
@@ -11,6 +12,7 @@ import torch.distributed as dist
 from torch.utils.data import DataLoader, Subset
 
 from met_lfm.ae import decode_frames, encode_frames, load_autoencoder
+from met_lfm.baselines import PIXEL_MODELS, PixelForecast
 from met_lfm.comparison import check_pair, write_comparison
 from met_lfm.config import load_config
 from met_lfm.data import build_dataset, load_latent_stats
@@ -55,6 +57,9 @@ class ForecastRun:
         self.path = path
         model_args = config["model_args"]
         self.backbone = model_args.get("backbone", "met")
+        self.metrics = StreamingMetrics(rollout, device=device)
+        self.seconds = 0.0
+        self.pixel = self.backbone in PIXEL_MODELS
         checkpoint = torch.load(path, map_location="cpu", weights_only=False)
         hparams = checkpoint.get("hyper_parameters") or {}
         saved = hparams.get("model_args", {})
@@ -63,6 +68,17 @@ class ForecastRun:
             raise ValueError(f"include_val_test_in_train does not match the training checkpoint {path}")
         self.global_step = checkpoint.get("global_step")
         self.epoch = checkpoint.get("epoch")
+        if self.pixel:
+            data = hparams.get("data_args", {})
+            if (saved.get("backbone") != self.backbone or self.exposed
+                    or any(data.get(k) != config["data_args"].get(k)
+                           for k in ("in_frames", "out_frames", "window_start_offset"))):
+                raise ValueError(f"Baseline checkpoint does not match the forecast protocol: {path}")
+            self.use_ema = False
+            self.model = PixelForecast(model_args, config["data_args"])
+            self.model.load_state_dict(checkpoint["state_dict"], strict=True)
+            self.model.eval().to(device)
+            return
         # These options can change the prediction without changing state dict shapes.
         defaults = {"num_heads": 6}
         if self.backbone == "met":
@@ -86,10 +102,10 @@ class ForecastRun:
         # Only the selected network needs to occupy GPU memory.
         (self.model.ema if self.use_ema else self.model.velocity).to(device)
         self.generators = [torch.Generator(device=device).manual_seed(seed + i) for i in range(members)]
-        self.metrics = StreamingMetrics(rollout, device=device)
-        self.seconds = 0.0
 
     def predict(self, history, ae, mean, std, chunk_size, rollout, steps):
+        if self.pixel:
+            return self.model(history).squeeze(2).unsqueeze(1).float()
         decoded = []
         for generator in self.generators:
             future = self.model.forecast_latents(
@@ -101,16 +117,16 @@ class ForecastRun:
     def save(self, directory, protocol):
         results = self.metrics.finalize()
         results.update(protocol)
-        if self.model.persistent_memory:
+        if not self.pixel and self.model.persistent_memory:
             results["persistent_memory"] = True
         if self.exposed:
             results["include_val_test_in_train"] = True
-        if self.model.c2ot_weight:
+        if not self.pixel and self.model.c2ot_weight:
             results["c2ot_weight"] = self.model.c2ot_weight
         if self.backbone == "looped_dit":
             results["num_loops"] = self.model.velocity.num_loops
-            if self.global_step is not None:
-                results.update(epoch=self.epoch, global_step=self.global_step)
+        if self.global_step is not None:
+            results.update(epoch=self.epoch, global_step=self.global_step)
         block = self.model.out_frames
         results.update(
             out_frames=block,
@@ -132,6 +148,8 @@ class ForecastRun:
 def main():
     args = parse_args()
     config = load_config(args.config)
+    backbone = config["model_args"].get("backbone", "met")
+    pixel = backbone in PIXEL_MODELS
     models = [(config, args.checkpoint)]
     comparing = args.compare_config is not None
     exposure_pair = False
@@ -156,6 +174,11 @@ def main():
     rollout = args.rollout or eval_args.get("rollout", 12)
     members = args.members or eval_args.get("members", 4)
     steps = args.steps or eval_args.get("steps") or model_args.get("sample_steps", 10)
+    if pixel:
+        if (members != 1 or args.steps or args.parallel_members or eval_args.get("use_ema")
+                or rollout != data_args["out_frames"]):
+            raise ValueError("Pixel baselines use a single deterministic forecast at the trained horizon.")
+        steps = 0
     batch_size = args.batch_size or eval_args.get("batch_size", 1)
     output_dir = args.output_dir or Path(eval_args.get("output_dir", "outputs/eval"))
     if args.output_dir is None:
@@ -195,6 +218,10 @@ def main():
                 break
     if args.limit_samples is not None:
         count = min(count, args.limit_samples)
+    # Identify the actual ordered forecasts independently of storage indices.
+    origins = [(kind, event, start + data_args.get("in_frames", 13))
+               for kind, event, _, start in dataset.windows[:count]]
+    window_digest = hashlib.sha256(json.dumps(origins).encode()).hexdigest()
     if count < available:
         dataset = Subset(dataset, range(count))
     if not len(dataset):
@@ -222,8 +249,10 @@ def main():
             raise ValueError("Exposure comparison requires matching checkpoint global_step values.")
         if any(run.epoch != cfg["train_args"].get("max_epochs", 100) - 1 for run, (cfg, _) in zip(runs, models)):
             raise ValueError("Wait for both training runs to finish and use their final last.ckpt files.")
-    ae = load_autoencoder(model_args["vae_checkpoint_path"], device)
-    mean, std = load_latent_stats(data_args["latent_stats_path"])
+    ae = mean = std = None
+    if not pixel:
+        ae = load_autoencoder(model_args["vae_checkpoint_path"], device)
+        mean, std = load_latent_stats(data_args["latent_stats_path"])
     print(f"Evaluating {len(dataset)}/{available} SEVIR {split} windows, {rollout} leads, {members} members on {device}.")
     for batch, (condition, target) in enumerate(loader, 1):
         condition = condition.to(device, non_blocking=True)
@@ -234,7 +263,7 @@ def main():
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         started = time.perf_counter()
-        history = encode_frames(ae, condition, mean, std, chunk_size=chunk_size)
+        history = condition if pixel else encode_frames(ae, condition, mean, std, chunk_size=chunk_size)
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         encode_seconds = time.perf_counter() - started
@@ -271,7 +300,8 @@ def main():
             return
     protocol = dict(
         thresholds=list(THRESHOLDS), pool_size=16, fss_scales=list(FSS_SCALES),
-        crps_method="gaussian", lead_minutes=[5 * lead for lead in range(1, rollout + 1)],
+        window_start_offset=data_args.get("window_start_offset", 0), window_digest=window_digest,
+        crps_method="deterministic_mae" if pixel else "gaussian", lead_minutes=[5 * lead for lead in range(1, rollout + 1)],
         num_samples=len(dataset), num_available=available, rollout=rollout, split=split, members=members, steps=steps,
         limit_events=limit_events, seed=seed, batch_size=batch_size, in_frames=data_args.get("in_frames", 13),
     )
