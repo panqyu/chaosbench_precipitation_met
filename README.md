@@ -2,12 +2,12 @@
 
 本次从零开始训练，仅 GRU 递推使用 FP32，其余模块沿用 BF16 混合精度。下方保留原版 14 轮记录。
 
-**训练中　·　第 1 / 300 轮**　　4 卡　　12-25 14:18 北京时间
+**训练中　·　第 1 / 300 轮**　　4 卡　　12-25 14:19 北京时间
 
-- 本轮完成 **50 / 145** 步，累计 **50 / 43,500** 步
+- 本轮完成 **70 / 145** 步，累计 **70 / 43,500** 步
 - 首轮验证完成后显示损失和验证改进率。
 
-![第 1 轮已完成 50 步](loss_curves.png)
+![第 1 轮已完成 70 步](loss_curves.png)
 
 [新训练逐轮指标 CSV](metrics.csv)　·　[上一组 W3S6](https://github.com/panqyu/chaosbench_precipitation_met/tree/met-swin-w3s6-progress#readme)
 
