@@ -1,14 +1,28 @@
-# Swin-MeT 训练进度 · W3S12 · PS2
+# Swin-MeT 训练进度 · W3S12 · PS2 · GRU FP32
 
-**已暂停　·　第 14 / 300 轮**　　4 卡　　12-25 13:51 北京时间
+本次从零开始训练，仅 GRU 递推使用 FP32，其余模块沿用 BF16 混合精度。下方保留原版 14 轮记录。
 
-- 本轮完成 **145 / 145** 步，累计 **2,030 / 43,500** 步，最近 3 轮平均每轮 12 分 30 秒
-- 第 14 轮训练损失 **0.067179**，EMA 验证损失 **0.082747**，验证改进率 **45.24%**
-- 最低验证损失 **0.082747**（第 14 轮），早停计数 **0 / 32**
+**训练中　·　第 1 / 300 轮**　　4 卡　　12-25 14:15 北京时间
 
-![前 14 轮训练损失、验证损失与验证改进率，最低验证损失出现在第 14 轮](loss_curves.png)
+- 本轮完成 **20 / 145** 步，累计 **20 / 43,500** 步
+- 首轮验证完成后显示损失和验证改进率。
 
-[逐轮指标 CSV](metrics.csv)　·　[上一组 W3S6](https://github.com/panqyu/chaosbench_precipitation_met/tree/met-swin-w3s6-progress#readme)
+![第 1 轮已完成 20 步](loss_curves.png)
+
+[新训练逐轮指标 CSV](metrics.csv)　·　[上一组 W3S6](https://github.com/panqyu/chaosbench_precipitation_met/tree/met-swin-w3s6-progress#readme)
+
+## 原版与新训练
+
+原版已停在第 14 轮（2,030 步），最低 EMA 验证损失 **0.082747**，验证改进率 **45.24%**。
+
+[原版看板](original/README.md)　·　[原版逐轮指标](original/metrics.csv)
+
+<details>
+<summary>展开原版 14 轮曲线</summary>
+
+![原版训练与验证曲线](original/loss_curves.png)
+
+</details>
 
 3 帧预热后进行 12 次单步预测，每步都输入真值。`val_skill` 衡量模型相对直接复制上一帧真值的均方误差降幅，越高越好。
 
