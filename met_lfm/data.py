@@ -48,16 +48,22 @@ class SEVIRDataset(Dataset):
 
         train_before = date.fromisoformat(str(data_args.get("date_train_before", "2019-01-01")))
         val_before = date.fromisoformat(str(data_args.get("date_val_before", "2019-06-01")))
-        if train_before >= val_before:
+        shared = data_args.get("share_val_test") is True
+        if shared:
+            if train_before != val_before:
+                raise ValueError("share_val_test requires equal train and validation cutoffs")
+            if split == "val":
+                split = "test"
+        elif train_before >= val_before:
             raise ValueError("date_train_before must precede date_val_before")
 
         with Path(data_args["event_timestamps_path"]).open(encoding="utf-8") as file:
             timestamps = json.load(file)
         threshold = float(data_args.get("vil_missing_threshold", 0.05))
         missing_map = {}
-        # The latent split uses the event IDs selected when the store was built.
+        # Shared validation must apply the same VIL quality filter as pixel evaluation.
         missing_path = data_args.get("vil_missing_path")
-        if not latents and threshold < 1.0 and missing_path:
+        if (not latents or (shared and split == "test")) and threshold < 1.0 and missing_path:
             with Path(missing_path).open(encoding="utf-8") as file:
                 missing_map = json.load(file)
         if latents:
@@ -151,8 +157,8 @@ def build_train_dataset(config):
 
 def build_dataset(data_args, split, *, latents: bool, forecast_frames=None):
     # Only the default latent loss windows use warmup. Explicit forecast requests keep IN6.
-    if (latents and split in ("train", "val") and forecast_frames is None
-            and "supervised_steps" in data_args):
+    if (latents and forecast_frames is None and "supervised_steps" in data_args
+            and (split in ("train", "val") or data_args.get("share_val_test") is True)):
         history = data_args["memory_warmup_steps"] + 1
         offset = data_args.get("window_start_offset", 0) + data_args["in_frames"] - history
         data_args = dict(data_args, in_frames=history, window_start_offset=offset)

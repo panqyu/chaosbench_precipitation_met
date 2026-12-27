@@ -17,6 +17,7 @@ from met_lfm.comparison import check_pair, write_comparison
 from met_lfm.config import load_config
 from met_lfm.data import build_dataset, load_latent_stats
 from met_lfm.metrics import FSS_SCALES, THRESHOLDS, StreamingMetrics
+from met_lfm.deterministic import DeterministicMeT
 from met_lfm.model import MeTLFM
 
 
@@ -60,6 +61,7 @@ class ForecastRun:
         self.metrics = StreamingMetrics(rollout, device=device)
         self.seconds = 0.0
         self.pixel = self.backbone in PIXEL_MODELS
+        self.det_met = self.backbone == "det_swin_met"
         checkpoint = torch.load(path, map_location="cpu", weights_only=False)
         hparams = checkpoint.get("hyper_parameters") or {}
         saved = hparams.get("model_args", {})
@@ -68,12 +70,13 @@ class ForecastRun:
             raise ValueError(f"include_val_test_in_train does not match the training checkpoint {path}")
         self.global_step = checkpoint.get("global_step")
         self.epoch = checkpoint.get("epoch")
-        if self.pixel:
+        if self.pixel or self.det_met:
             data = hparams.get("data_args", {})
             if (saved.get("backbone") != self.backbone or self.exposed
                     or any(data.get(k) != config["data_args"].get(k)
                            for k in ("in_frames", "out_frames", "window_start_offset"))):
                 raise ValueError(f"Baseline checkpoint does not match the forecast protocol: {path}")
+        if self.pixel:
             self.use_ema = False
             self.model = PixelForecast(model_args, config["data_args"])
             self.model.load_state_dict(checkpoint["state_dict"], strict=True)
@@ -90,7 +93,8 @@ class ForecastRun:
         for key, default in defaults.items():
             if saved and saved.get(key, default) != model_args.get(key, default):
                 raise ValueError(f"{key} does not match the training checkpoint {path}")
-        self.model = MeTLFM(model_args, config["data_args"])
+        model_cls = DeterministicMeT if self.det_met else MeTLFM
+        self.model = model_cls(model_args, config["data_args"])
         self.model.load_state_dict(checkpoint["state_dict"], strict=True)
         del checkpoint
         self.model.eval()
@@ -100,12 +104,18 @@ class ForecastRun:
         if self.use_ema and self.model.ema is None:
             raise ValueError(f"EMA requested but unavailable in {path}")
         # Only the selected network needs to occupy GPU memory.
+        if self.det_met:
+            self.forecaster = (self.model.ema if self.use_ema else self.model.net).to(device)
+            return
         (self.model.ema if self.use_ema else self.model.velocity).to(device)
         self.generators = [torch.Generator(device=device).manual_seed(seed + i) for i in range(members)]
 
     def predict(self, history, ae, mean, std, chunk_size, rollout, steps):
         if self.pixel:
             return self.model(history).squeeze(2).unsqueeze(1).float()
+        if self.det_met:
+            future = self.forecaster(history, n_frames=rollout)
+            return decode_frames(ae, future, mean, std, chunk_size=chunk_size).squeeze(2).unsqueeze(1).float()
         decoded = []
         for generator in self.generators:
             future = self.model.forecast_latents(
@@ -121,7 +131,7 @@ class ForecastRun:
             results["persistent_memory"] = True
         if self.exposed:
             results["include_val_test_in_train"] = True
-        if not self.pixel and self.model.c2ot_weight:
+        if not (self.pixel or self.det_met) and self.model.c2ot_weight:
             results["c2ot_weight"] = self.model.c2ot_weight
         if self.backbone == "looped_dit":
             results["num_loops"] = self.model.velocity.num_loops
@@ -150,6 +160,7 @@ def main():
     config = load_config(args.config)
     backbone = config["model_args"].get("backbone", "met")
     pixel = backbone in PIXEL_MODELS
+    det_met = backbone == "det_swin_met"
     models = [(config, args.checkpoint)]
     comparing = args.compare_config is not None
     exposure_pair = False
@@ -172,12 +183,16 @@ def main():
     if limit_events is not None and (type(limit_events) is not int or limit_events < 1):
         raise ValueError("eval_args.limit_events must be a positive integer or null.")
     rollout = args.rollout or eval_args.get("rollout", 12)
-    members = args.members or eval_args.get("members", 4)
+    members = args.members or eval_args.get("members", 1 if det_met else 4)
     steps = args.steps or eval_args.get("steps") or model_args.get("sample_steps", 10)
     if pixel:
         if (members != 1 or args.steps or args.parallel_members or eval_args.get("use_ema")
                 or rollout != data_args["out_frames"]):
             raise ValueError("Pixel baselines use a single deterministic forecast at the trained horizon.")
+        steps = 0
+    if det_met:
+        if members != 1 or args.steps or args.parallel_members:
+            raise ValueError("Deterministic Swin-MeT uses one forecast without Euler steps.")
         steps = 0
     batch_size = args.batch_size or eval_args.get("batch_size", 1)
     output_dir = args.output_dir or Path(eval_args.get("output_dir", "outputs/eval"))
@@ -301,7 +316,7 @@ def main():
     protocol = dict(
         thresholds=list(THRESHOLDS), pool_size=16, fss_scales=list(FSS_SCALES),
         window_start_offset=data_args.get("window_start_offset", 0), window_digest=window_digest,
-        crps_method="deterministic_mae" if pixel else "gaussian", lead_minutes=[5 * lead for lead in range(1, rollout + 1)],
+        crps_method="deterministic_mae" if pixel or det_met else "gaussian", lead_minutes=[5 * lead for lead in range(1, rollout + 1)],
         num_samples=len(dataset), num_available=available, rollout=rollout, split=split, members=members, steps=steps,
         limit_events=limit_events, seed=seed, batch_size=batch_size, in_frames=data_args.get("in_frames", 13),
     )

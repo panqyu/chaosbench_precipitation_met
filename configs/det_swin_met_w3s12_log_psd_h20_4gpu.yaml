@@ -1,0 +1,58 @@
+# W3S12 全参数微调，按 H100 快照的 EMA 初始化。仅推理时滚动。
+# python train.py --config configs/det_swin_met_w3s12_log_psd_h20_4gpu.yaml
+model_args:
+  backbone: det_swin_met
+  persistent_memory: true
+  drop_path_rate: 0.2
+  learning_rate: 0.00001
+  log_psd_weight: 0.005
+  log_psd_eps: 0.01  # 正交 FFT 功率单位，限制低能量频带的梯度
+  weight_decay: 0.01
+  ema_decay: 0.999
+  vae_checkpoint_path: ../.sevir/model/flowcast/ae_early_stopping_model.pt
+
+data_args:
+  zarr_root: ../.sevir/result/sevir-data-zarr
+  latent_store: vil_latent
+  event_timestamps_path: ../assets/sevir/event_timestamps.json
+  vil_missing_path: ../assets/sevir/event_vil_missing.json
+  latent_stats_path: ../assets/sevir/flowcast_latent_stats.json
+  vil_missing_threshold: 0.01
+  event_type: [storm, random]
+  # 6 月 1 日前用于训练，之后（含当天）验证和测试共用，测试集不再独立。
+  date_train_before: '2019-06-01'
+  date_val_before: '2019-06-01'
+  share_val_test: true
+  stride: {storm: 4, random: 12}
+  # 首窗 9–11 预热，12–23 逐帧监督 13–24。自由滚动仅输入 9–12。
+  in_frames: 4
+  window_start_offset: 9
+  memory_warmup_steps: 3
+  supervised_steps: 12
+  out_frames: 1
+
+train_args:
+  seed: 42
+  warm_start_checkpoint: ../checkpoints/det_swin_met_w3s12_h100_2gpu/160-24150-0.04845.ckpt
+  output_dir: ../runs/det_swin_met_w3s12_log_psd_h20_4gpu
+  accelerator: gpu
+  devices: 4
+  batch_size: 11
+  accumulate_grad_batches: 9  # 4 × 11 × 9 = 396
+  num_workers: 4
+  precision: bf16-mixed
+  max_epochs: 20
+  gradient_clip_val: 1.0
+  log_cuda_memory: true
+
+eval_args:
+  output_dir: ../outputs/det_swin_met_w3s12_log_psd_h20_4gpu
+  device: cuda:0
+  split: test
+  limit_events: 200
+  use_ema: true
+  rollout: 12
+  members: 1
+  batch_size: 2
+  num_workers: 4
+  ae_chunk_size: 2

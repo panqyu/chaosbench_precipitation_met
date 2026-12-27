@@ -15,6 +15,7 @@ from torch.utils.data import ConcatDataset, DataLoader, RandomSampler
 from met_lfm.baselines import PIXEL_MODELS, PixelForecast, pixel_training_data
 from met_lfm.config import load_config
 from met_lfm.data import build_dataset, build_train_dataset
+from met_lfm.deterministic import DeterministicMeT
 from met_lfm.model import MeTLFM
 
 
@@ -49,7 +50,7 @@ class CudaMemoryLog(pl.Callback):
 def build_loaders(config, **loader_args):
     data_args = config["data_args"]
     backbone = config.get("model_args", {}).get("backbone", "met")
-    if backbone in PIXEL_MODELS and data_args.get("include_val_test_in_train"):
+    if backbone in (*PIXEL_MODELS, "det_swin_met") and data_args.get("include_val_test_in_train"):
         raise ValueError("Baseline training must use the train split only.")
     if backbone in PIXEL_MODELS:
         train_set = pixel_training_data(data_args, "train")
@@ -111,6 +112,7 @@ def main():
 
     joint = model_args.get("backbone") == "looped_dit" and data_args.get("out_frames") == 12
     pixel = model_args.get("backbone") in PIXEL_MODELS
+    det_met = model_args.get("backbone") == "det_swin_met"
     monitor = train_args.get("monitor_metric", "val_loss") if pixel else "val_loss"
     mode = "max" if monitor == "val_csi" else "min"
     checkpoint = ModelCheckpoint(
@@ -123,6 +125,13 @@ def main():
     )
     if pixel:
         model = PixelForecast(model_args, data_args, monitor_metric=monitor)
+    elif det_met:
+        model = DeterministicMeT(model_args, data_args)
+        init = train_args.get("warm_start_checkpoint")
+        if init and not args.resume_from_checkpoint:
+            if any((output_dir / "checkpoints").glob("*.ckpt")):
+                raise ValueError("Warm start needs an empty checkpoint directory. Use --resume-from-checkpoint to resume.")
+            model.warm_start_ema(init)
     else:
         model = MeTLFM(model_args, data_args)
         model.base_seed = train_args.get("seed", 42)
@@ -136,10 +145,10 @@ def main():
             monitor=None, every_n_epochs=1, enable_version_counter=False,
         )
         callbacks.append(latest)
-    if not pixel and model.rollout_steps:
+    if not (pixel or det_met) and model.rollout_steps:
         if not args.resume_from_checkpoint:
             model.load_baseline_ema(train_args.get("warm_start_checkpoint"), output_dir)
-    if "patience" in train_args and (pixel or model.rollout_steps or model.supervised_steps is not None):
+    if "patience" in train_args and (pixel or det_met or model.rollout_steps or model.supervised_steps is not None):
         callbacks.append(EarlyStopping(monitor=monitor, mode=mode, patience=train_args["patience"]))
     trainer = pl.Trainer(
         default_root_dir=output_dir,

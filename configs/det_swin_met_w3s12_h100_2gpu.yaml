@@ -1,0 +1,57 @@
+# 双尺度 deterministic Swin-MeT，48²×128 → 24²×512 → 48²×128。
+# python train.py --config configs/det_swin_met_w3s12_h100_2gpu.yaml
+# python eval.py --config configs/det_swin_met_w3s12_h100_2gpu.yaml --checkpoint <ckpt>
+model_args:
+  backbone: det_swin_met
+  persistent_memory: true
+  drop_path_rate: 0.2
+  learning_rate: 0.0001
+  weight_decay: 0.01
+  ema_decay: 0.999
+  # 训练仅读取预计算 latent，像素评测沿用 H100 集群共享的 FlowCast AE。
+  vae_checkpoint_path: /workspace/share/code/precipitation/chaosbench_precipitation_nowcasting/checkpoints/flowcast/ae_early_stopping_model.pt
+
+data_args:
+  zarr_root: /workspace/data/sevir/sevir-data-zarr
+  latent_store: vil_latent
+  event_timestamps_path: ../assets/sevir/event_timestamps.json
+  vil_missing_path: ../assets/sevir/event_vil_missing.json
+  latent_stats_path: ../assets/sevir/flowcast_latent_stats.json
+  vil_missing_threshold: 0.01
+  event_type: [storm, random]
+  # 6 月 1 日前用于训练，之后（含当天）验证和测试共用，测试集不再独立。
+  date_train_before: '2019-06-01'
+  date_val_before: '2019-06-01'
+  share_val_test: true
+  stride: {storm: 4, random: 12}
+  # 首窗 9–11 预热，12–23 逐帧监督 13–24。自由滚动仅输入 9–12。
+  in_frames: 4
+  window_start_offset: 9
+  memory_warmup_steps: 3
+  supervised_steps: 12
+  out_frames: 1
+
+train_args:
+  seed: 42
+  output_dir: ../runs/det_swin_met_w3s12_h100_2gpu
+  accelerator: gpu
+  devices: 2
+  batch_size: 22
+  accumulate_grad_batches: 9  # 2 × 22 × 9 = 396
+  num_workers: 4
+  precision: bf16-mixed
+  max_epochs: 300
+  patience: 32
+  gradient_clip_val: 1.0
+  log_cuda_memory: true
+
+eval_args:
+  output_dir: ../outputs/det_swin_met_w3s12_h100_2gpu
+  device: cuda:0
+  split: test
+  use_ema: true
+  rollout: 12
+  members: 1
+  batch_size: 2
+  num_workers: 4
+  ae_chunk_size: 2
