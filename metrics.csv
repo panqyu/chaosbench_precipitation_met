@@ -1,1 +1,2 @@
 epoch,global_step,train_loss_epoch,train_mse_epoch,train_log_psd_epoch,val_loss,val_log_psd,val_skill
+1,150,0.04919207841,0.04874043167,0.09033375978,0.0484540984,0.1058654562,0.6793407124
